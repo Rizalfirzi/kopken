@@ -47,6 +47,19 @@ try {
     }
 
     $api = new KopiKenanganApi();
+    $outletCode = trim((string)($data['outletCode'] ?? config('store.default_outlet', 'LA.CODEFIN')));
+    $stockCheck = $api->validateCartStock($outletCode, $data['items']);
+    if (empty($stockCheck['valid'])) {
+        http_response_code(409);
+        echo json_encode([
+            'success' => false,
+            'reason' => $stockCheck['reason'] ?? 'sold_out',
+            'unavailableItems' => $stockCheck['unavailableItems'] ?? [],
+            'message' => $stockCheck['message'] ?? 'Beberapa menu di keranjang sedang habis di outlet ini.',
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
     $result = $api->saveOrder($data);
 
     echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);

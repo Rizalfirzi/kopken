@@ -249,6 +249,8 @@
             <button class="sheet-close" data-close="cartSheet" aria-label="Tutup">✕</button>
         </div>
         <div class="sheet-body">
+            <!-- Stock Validation Error Alert -->
+            <div id="checkoutStockAlert" style="display:none;background:#FFF1F2;border:1.5px solid #FDA4AF;color:#BE123C;border-radius:12px;padding:12px 14px;margin-bottom:14px;font-size:12.5px;line-height:1.45;font-weight:600"></div>
             <!-- Items in Cart -->
             <div id="cartItemsList" style="display:flex;flex-direction:column;gap:10px;margin-bottom:18px"></div>
 

@@ -33,7 +33,7 @@ $config = [
     'app_name' => 'Kedai Kyuti',
     'app_domain' => 'kedaikyuti.my.id',
     'app_env' => 'production',
-    'version' => '2.3.2',
+    'version' => '2.4.0',
 
     // =========================================================================
     // 1. BRANDING, NAMA WEB & BIO PROFILE (Revisi Poin 1, 2, 5)
@@ -492,9 +492,9 @@ $config = [
         ],
     ],
 
-    // Primary Active API Endpoint (Kopi Kenangan)
-    'api_base_url' => 'https://kopkenapi.swamptechnology.id/api',
-    'api_origin' => 'https://kopkenapi.swamptechnology.id',
+    // Primary Active API Endpoint (Kopi Kenangan) - supports .env / environment override
+    'api_base_url' => rtrim((string)(getenv('API_BASE_URL') ?: getenv('KOPKEN_API_BASE_URL') ?: 'https://kopkenapi.swamptechnology.id/api'), '/'),
+    'api_origin' => rtrim((string)(getenv('API_ORIGIN') ?: getenv('KOPKEN_API_ORIGIN') ?: 'https://kopkenapi.swamptechnology.id'), '/'),
     'api_timeout' => 5,
     'cache_ttl' => [
         'outlets' => 1800,

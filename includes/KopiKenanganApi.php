@@ -36,6 +36,42 @@ class KopiKenanganApi
     }
 
     /**
+     * Centralized API request helper anchored to configured baseUrl (https://kopkenapi.swamptechnology.id/api).
+     */
+    protected function apiRequest(string $endpoint, array $params = [], int $retry = 1, int $timeoutOverride = 0): ?array
+    {
+        $url = rtrim($this->baseUrl, '/') . '/' . ltrim($endpoint, '/');
+        return $this->httpRequest($url, $params, $retry, $timeoutOverride);
+    }
+
+    /**
+     * Normalize raw store record returned by kopkenapi endpoints into standard outlet schema.
+     */
+    protected function normalizeUpstreamStore(array $s): ?array
+    {
+        $code = trim((string)($s['code'] ?? $s['store_code'] ?? $s['alias'] ?? ''));
+        if ($code === '') {
+            return null;
+        }
+        return [
+            'code' => $code,
+            'id' => $s['id'] ?? null,
+            'name' => trim((string)($s['name'] ?? $s['store_name'] ?? $code)),
+            'address' => trim((string)($s['address'] ?? '')),
+            'city' => trim((string)($s['city_name'] ?? $s['alias'] ?? '')),
+            'lat' => (float)($s['latitude'] ?? 0),
+            'lng' => (float)($s['longitude'] ?? 0),
+            'isOpen' => !empty($s['is_open']),
+            'canOrder' => !empty($s['is_open']),
+            'hours' => (!empty($s['open']) && !empty($s['close'])) ? substr($s['open'], 0, 5) . ' - ' . substr($s['close'], 0, 5) : '07:00 - 22:00',
+            'img' => $s['image_url'] ?? ($s['img'] ?? ''),
+            'category' => $s['category'] ?? '',
+            'phone' => $s['phone'] ?? '',
+            'distanceKm' => !empty($s['distance_str']) ? $s['distance_str'] : null,
+        ];
+    }
+
+    /**
      * Fetch list of outlets with real-time hours evaluation, search, and distance sorting.
      * Directly queries kopkenapi.swamptechnology.id with zero DB overhead for optimal Vercel performance.
      */
@@ -57,40 +93,50 @@ class KopiKenanganApi
         }
 
         $outlets = [];
+        $seenCodes = [];
 
         // 1. If GPS coordinates provided and no search query, query nearest stores directly from kopkenapi
         if ($lat !== null && $lng !== null && !$isSearch) {
-            $nearestUrl = 'https://kopkenapi.swamptechnology.id/api/store/nearest';
-            $resp = $this->httpRequest($nearestUrl, [
+            $resp = $this->apiRequest('/store/nearest', [
                 'lat' => $lat,
                 'lng' => $lng,
                 'limit' => 30
             ]);
-            $rawStores = $resp['data']['store'] ?? [];
-            if (!empty($rawStores) && is_array($rawStores)) {
-                foreach ($rawStores as $s) {
-                    $code = $s['code'] ?? $s['store_code'] ?? '';
-                    if (empty($code)) continue;
-                    $outlets[] = [
-                        'code' => $code,
-                        'id' => $s['id'] ?? null,
-                        'name' => $s['name'] ?? $s['store_name'] ?? $code,
-                        'address' => $s['address'] ?? '',
-                        'city' => $s['alias'] ?? '',
-                        'lat' => (float)($s['latitude'] ?? 0),
-                        'lng' => (float)($s['longitude'] ?? 0),
-                        'isOpen' => !empty($s['is_open']),
-                        'canOrder' => !empty($s['is_open']),
-                        'hours' => (!empty($s['open']) && !empty($s['close'])) ? substr($s['open'], 0, 5) . ' - ' . substr($s['close'], 0, 5) : '07:00 - 22:00',
-                        'category' => $s['category'] ?? '',
-                        'phone' => $s['phone'] ?? '',
-                        'distanceKm' => !empty($s['distance_str']) ? $s['distance_str'] : null,
-                    ];
+            foreach ($resp['data']['store'] ?? [] as $s) {
+                $norm = is_array($s) ? $this->normalizeUpstreamStore($s) : null;
+                if ($norm && !isset($seenCodes[$norm['code']])) {
+                    $seenCodes[$norm['code']] = true;
+                    $outlets[] = $norm;
                 }
             }
         }
 
-        // 2. If no GPS or nearest was empty, query from fast bundled master database
+        // 2. If search query provided, query kopkenapi pageable store search first, then supplement with master list
+        if ($isSearch) {
+            $resp = $this->apiRequest('/store/query_pageable_store', [
+                'q' => $query,
+                'page' => 1,
+                'pageSize' => 40,
+            ]);
+            $rawRows = $resp['data']['store'] ?? ($resp['data']['rows'] ?? []);
+            foreach ($rawRows as $s) {
+                $norm = is_array($s) ? $this->normalizeUpstreamStore($s) : null;
+                if ($norm && !isset($seenCodes[$norm['code']])) {
+                    $seenCodes[$norm['code']] = true;
+                    $outlets[] = $norm;
+                }
+            }
+            $localMatches = $this->getFallbackOutlets($query, $lat, $lng);
+            foreach ($localMatches as $lm) {
+                $c = $lm['code'] ?? '';
+                if ($c !== '' && !isset($seenCodes[$c])) {
+                    $seenCodes[$c] = true;
+                    $outlets[] = $lm;
+                }
+            }
+        }
+
+        // 3. Default list or GPS failover -> load fast bundled nationwide master database
         if (empty($outlets)) {
             $outlets = $this->getFallbackOutlets($query, $lat, $lng);
         }
@@ -318,9 +364,8 @@ class KopiKenanganApi
 
         $masterMenu = $this->getFallbackMenu($outletCode);
 
-        // Direct fetch from kopkenapi.swamptechnology.id (0ms DB overhead, Vercel optimized)
-        $url = 'https://kopkenapi.swamptechnology.id/api/product/query_product_menu';
-        $response = $this->httpRequest($url, ['store_code' => $outletCode]);
+        // Direct fetch from centralized baseUrl (kopkenapi.swamptechnology.id)
+        $response = $this->apiRequest('/product/query_product_menu', ['store_code' => $outletCode]);
 
         if (!empty($response['data']['menu_groups']) && is_array($response['data']['menu_groups'])) {
             $menuData = $this->parseKopkenApiMenu($response, $outletCode, $masterMenu);
@@ -1369,8 +1414,7 @@ class KopiKenanganApi
             }
 
             if ($rawV2 === null) {
-                $v2Url = rtrim($this->baseUrl, '/') . '/product/get_product_options_v2';
-                $resp = $this->httpRequest($v2Url, [
+                $resp = $this->apiRequest('/product/get_product_options_v2', [
                     'product_id' => $resolvedProductId,
                     'store_code' => $outletCode,
                 ], 1, 6);
@@ -1765,6 +1809,166 @@ class KopiKenanganApi
             'normals' => $normals,
             'isFood' => false,
             'fromLiveApi' => false,
+        ];
+    }
+
+    /**
+     * Validate cart items against live outlet stock directly from API before checkout execution.
+     */
+    public function validateCartStock(string $outletCode, array $items): array
+    {
+        $outletCode = trim($outletCode);
+        if ($outletCode === '') {
+            $outletCode = config('store.default_outlet', 'LA.CODEFIN');
+        }
+
+        // Force live upstream menu & stock check bypassing local cache
+        $freshMenu = $this->getMenu($outletCode, true);
+
+        if (!empty($freshMenu['isClosed'])) {
+            return [
+                'success' => true,
+                'valid' => false,
+                'reason' => 'outlet_closed',
+                'unavailableItems' => [],
+                'message' => "Maaf, outlet {$outletCode} saat ini sedang tutup dan belum dapat menerima pesanan.",
+                'freshMenu' => $freshMenu,
+            ];
+        }
+
+        $menuByKey = [];
+        $menuById = [];
+        $menuByCode = [];
+        $menuByNormName = [];
+
+        foreach ($freshMenu['items'] ?? [] as $mi) {
+            if (!empty($mi['isBundling']) || ($mi['category'] ?? '') === 'Bundling') {
+                continue;
+            }
+            $mKey = strtolower((string)($mi['key'] ?? ''));
+            $mId = (string)($mi['id'] ?? '');
+            $mCode = (string)($mi['code'] ?? '');
+            $mNorm = strtolower(preg_replace('/[^a-z0-9]/', '', (string)($mi['name'] ?? '')));
+
+            if ($mKey !== '') $menuByKey[$mKey] = $mi;
+            if ($mId !== '') $menuById[$mId] = $mi;
+            if ($mCode !== '') $menuByCode[$mCode] = $mi;
+            if ($mNorm !== '') $menuByNormName[$mNorm] = $mi;
+        }
+
+        $bundleAliases = [
+            'chocochipcookie' => ['chocochipcookie', 'chocochipcookies'],
+            'bananachocosoftbake' => ['bananachocosoftbakedcookie', 'bananachocosoftbake', 'bananachoco'],
+            'sweethoneysoftbake' => ['sweethoneysoftbakedcookie', 'sweethoneysoftbake'],
+            'oatmealraisinsoftbake' => ['oatmealraisinsoftbakedcookie', 'oatmealraisinsoftbake'],
+            'dutchchocokenangan' => ['dutchchocokenanganfrappe', 'dutchchocolate', 'dutchchocokenangan'],
+            'butterscotchkenangan' => ['butterscotchkenanganfrappe', 'butterscotchkenangan'],
+        ];
+
+        $rawBStatus = config('pricing.bundling_status', []);
+        $bundlingStatus = array_merge([
+            'bundle_2_cup_large' => true,
+            'bundle_2_frappe' => true,
+            'promo_minuman_special' => true,
+            'bundle_hemat_3_item' => true,
+        ], is_array($rawBStatus) ? $rawBStatus : []);
+
+        $unavailable = [];
+        $checkedProductIds = [];
+
+        foreach ($items as $cartItem) {
+            $name = trim((string)($cartItem['name'] ?? 'Item'));
+            $isBundle = !empty($cartItem['isBundling']) || ($cartItem['category'] ?? '') === 'Bundling';
+
+            if ($isBundle) {
+                $bKey = (string)($cartItem['key'] ?? '');
+                if ($bKey !== '' && isset($bundlingStatus[$bKey]) && $bundlingStatus[$bKey] === false) {
+                    $unavailable[] = ['name' => $name, 'reason' => 'Paket sedang tidak tersedia'];
+                    continue;
+                }
+
+                $choicesStr = trim((string)($cartItem['bundleChoices'] ?? ''));
+                if ($choicesStr !== '') {
+                    // Strip preferences inside parentheses before splitting '+'
+                    $cleanedChoices = preg_replace('/\([^)]*\)/', '', $choicesStr);
+                    $parts = array_filter(array_map('trim', explode('+', (string)$cleanedChoices)));
+                    foreach ($parts as $partName) {
+                        $normPart = strtolower(preg_replace('/[^a-z0-9]/', '', $partName));
+                        if ($normPart === '') continue;
+                        $targets = $bundleAliases[$normPart] ?? [$normPart];
+                        $matchedComponent = null;
+                        foreach ($targets as $t) {
+                            if (isset($menuByNormName[$t])) {
+                                $matchedComponent = $menuByNormName[$t];
+                                break;
+                            }
+                        }
+                        if ($matchedComponent === null) {
+                            foreach ($menuByNormName as $mn => $mi) {
+                                if (str_contains($mn, $normPart) || str_contains($normPart, $mn)) {
+                                    $matchedComponent = $mi;
+                                    break;
+                                }
+                            }
+                        }
+                        if ($matchedComponent && (!empty($matchedComponent['isSoldOut']) || !empty($matchedComponent['notCarried']))) {
+                            $unavailable[] = [
+                                'name' => "$name ($partName)",
+                                'reason' => 'Varian dalam paket sedang habis / Sold Out',
+                            ];
+                        }
+                    }
+                }
+                continue;
+            }
+
+            $cKey = strtolower((string)($cartItem['key'] ?? ''));
+            $cCode = (string)($cartItem['code'] ?? '');
+            $cId = (string)($cartItem['productId'] ?? $cartItem['id'] ?? '');
+            $cNorm = strtolower(preg_replace('/[^a-z0-9]/', '', $name));
+
+            $matched = ($cKey !== '' ? ($menuByKey[$cKey] ?? null) : null)
+                ?? ($cCode !== '' ? ($menuByCode[$cCode] ?? null) : null)
+                ?? ($cId !== '' ? ($menuById[$cId] ?? null) : null)
+                ?? ($cNorm !== '' ? ($menuByNormName[$cNorm] ?? null) : null);
+
+            if ($matched === null) {
+                if (!empty($freshMenu['live'])) {
+                    $unavailable[] = ['name' => $name, 'reason' => 'Tidak tersedia di outlet ini'];
+                }
+                continue;
+            }
+
+            if (!empty($matched['isSoldOut']) || !empty($matched['notCarried'])) {
+                $unavailable[] = ['name' => $name, 'reason' => 'Stok Habis / Sold Out di outlet'];
+                continue;
+            }
+
+            // Cross-check live v2 endpoint for non-food drink items to verify real-time is_sold_out
+            $pid = (string)($matched['id'] ?? '');
+            if (empty($matched['isFood']) && $pid !== '' && ctype_digit($pid) && !isset($checkedProductIds[$pid])) {
+                $checkedProductIds[$pid] = true;
+                $detail = $this->getItemDetails($outletCode, (string)($matched['code'] ?? ''), (string)($matched['key'] ?? ''), $pid, true);
+                if (!empty($detail['isSoldOut'])) {
+                    $unavailable[] = ['name' => $name, 'reason' => 'Stok Habis / Sold Out di outlet'];
+                }
+            }
+        }
+
+        $isValid = empty($unavailable);
+        $message = '';
+        if (!$isValid) {
+            $namesList = array_values(array_unique(array_map(fn($u) => $u['name'], $unavailable)));
+            $message = 'Stok habis / tidak tersedia: ' . implode(', ', $namesList) . '. Hapus menu tersebut dari keranjang untuk melanjutkan pesanan.';
+        }
+
+        return [
+            'success' => true,
+            'valid' => $isValid,
+            'reason' => $isValid ? 'ok' : 'sold_out',
+            'unavailableItems' => $unavailable,
+            'message' => $message,
+            'freshMenu' => $freshMenu,
         ];
     }
 

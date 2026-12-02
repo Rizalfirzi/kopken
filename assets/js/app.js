@@ -4,6 +4,69 @@
  * Handles State, API Integration, Modals, Bundling, Cart, Pickup Time & WhatsApp Checkout.
  */
 
+// Centralized API Configuration (Synced to Backend Upstream: https://kopkenapi.swamptechnology.id/)
+const API_CONFIG = {
+    upstreamBaseUrl: window.INITIAL_DATA?.apiBaseUrl || 'https://kopkenapi.swamptechnology.id/api',
+    endpoints: {
+        outlets: 'api/outlets.php',
+        menu: 'api/menu.php',
+        item: 'api/kopken/item',
+        stockCheck: 'api/stock.php',
+        order: 'api/order.php',
+        track: 'api/track.php',
+        orderStatus: 'api/order_status.php',
+        wifi: 'api/kopken/wifi',
+        adminPricing: 'api/admin_pricing.php',
+        reviews: window.INITIAL_DATA?.reviewsUrl || 'api/reviews.php'
+    }
+};
+
+/**
+ * Centralized HTTP fetch wrapper for all client requests.
+ * Supports noCache: true ({ cache: 'no-store' } + cache-buster) so menu/product/stock fetches bypass browser caches.
+ */
+async function apiRequest(endpoint, options = {}) {
+    const { params = null, noCache = false, ...fetchOpts } = options;
+    let url = endpoint;
+    const qs = new URLSearchParams();
+    if (params && typeof params === 'object') {
+        Object.entries(params).forEach(([k, v]) => {
+            if (v !== undefined && v !== null && v !== '') {
+                qs.set(k, String(v));
+            }
+        });
+    }
+    if (noCache) {
+        qs.set('_t', String(Date.now()));
+    }
+    const qsStr = qs.toString();
+    if (qsStr) {
+        url += (url.includes('?') ? '&' : '?') + qsStr;
+    }
+
+    const reqInit = { ...fetchOpts };
+    if (noCache) {
+        reqInit.cache = 'no-store';
+    }
+    const res = await fetch(url, reqInit);
+    const text = await res.text();
+    let data = {};
+    if (text) {
+        try {
+            data = JSON.parse(text);
+        } catch (err) {
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+            }
+            throw err;
+        }
+    }
+    if (data && typeof data === 'object' && data.httpStatus == null) {
+        data.httpStatus = res.status;
+    }
+    return data;
+}
+
 // Initialize Application State
 const AppState = {
     view: 'hub', // 'hub' or 'store'
@@ -65,14 +128,29 @@ const AppState = {
     }
 };
 
-// Global Outlet Store Map for Fast Lookups
-const outletStore = new Map();
-if (AppState.outlet && AppState.outlet.code) {
-    outletStore.set(AppState.outlet.code, AppState.outlet);
+// Lookup Outlet directly from active list or currently rendered DOM items (no persistent Map cache)
+function findOutletByCode(code) {
+    if (!code) return null;
+    const fromList = (AppState.outlets || []).find(o => o.code === code);
+    if (fromList) return fromList;
+    const el = document.querySelector(`.outlet-item[data-code="${code}"]`);
+    if (el) {
+        const isPrem = el.dataset.ispremium === 'true';
+        return {
+            code: code,
+            name: el.dataset.name || code,
+            address: el.dataset.address || '',
+            statusText: el.dataset.status || 'Buka',
+            canOrder: el.dataset.canorder === 'true',
+            hours: el.dataset.hours || 'Buka Setiap Hari',
+            img: el.dataset.img || '',
+            isPremium: isPrem,
+            premium: isPrem
+        };
+    }
+    if (AppState.outlet && AppState.outlet.code === code) return AppState.outlet;
+    return null;
 }
-(AppState.outlets || []).forEach(o => {
-    if (o && o.code) outletStore.set(o.code, o);
-});
 
 // Currency & String Formatting Helpers
 const $ = (sel) => document.querySelector(sel);
@@ -420,22 +498,11 @@ function renderOutletList(items) {
         return;
     }
 
-    items.forEach(o => {
-        if (o && o.code) {
-            const existing = outletStore.get(o.code);
-            if (existing && typeof existing.isPremium === 'boolean') {
-                o.isPremium = existing.isPremium;
-                o.premium = existing.isPremium;
-            } else {
-                outletStore.set(o.code, o);
-            }
-        }
-    });
-
     container.innerHTML = items.map(o => {
         const isActive = AppState.outlet && AppState.outlet.code === o.code;
         const safeCode = (o.code || '').replace(/"/g, '&quot;');
         const safeName = (o.name || '').replace(/"/g, '&quot;');
+        const safeAddr = (o.address || '').replace(/"/g, '&quot;');
         const safeStatus = (o.statusText || 'Buka').replace(/"/g, '&quot;');
         const safeHours = (o.hours || '').replace(/"/g, '&quot;');
         const safeImg = (o.img || 'https://cdn.kopikenangan.com/public/da484154-47b1-a756-54a4-8b3490fb0eae').replace(/"/g, '&quot;');
@@ -445,9 +512,11 @@ function renderOutletList(items) {
             <div class="outlet-item ${isActive ? 'active' : ''}" 
                  data-code="${safeCode}"
                  data-name="${safeName}"
+                 data-address="${safeAddr}"
                  data-status="${safeStatus}"
                  data-hours="${safeHours}"
                  data-canorder="${o.canOrder ? 'true' : 'false'}"
+                 data-ispremium="${isPrem ? 'true' : 'false'}"
                  data-img="${safeImg}">
                 <img class="outlet-thumb" src="${safeImg}" alt="${safeName}" onerror="this.src='https://placehold.co/100x100?text=Kopi'">
                 <div class="outlet-item-body">
@@ -482,21 +551,7 @@ if (outletListContainer) {
 window.selectOutlet = function(code) {
     if (!code) return;
 
-    let found = outletStore.get(code) || (AppState.outlets || []).find(o => o.code === code);
-    if (!found) {
-        const el = document.querySelector(`.outlet-item[data-code="${code}"]`);
-        if (el) {
-            found = {
-                code: code,
-                name: el.dataset.name || code,
-                statusText: el.dataset.status || 'Buka',
-                canOrder: el.dataset.canorder === 'true',
-                hours: el.dataset.hours || 'Buka Setiap Hari',
-                img: el.dataset.img || ''
-            };
-            outletStore.set(code, found);
-        }
-    }
+    let found = findOutletByCode(code);
 
     if (!found) return;
 
@@ -525,7 +580,7 @@ window.selectOutlet = function(code) {
         window.history.pushState({ outlet: found.code }, '', url.toString());
     }
 
-    fetchMenu(found.code, false);
+    fetchMenu(found.code, true);
     fetchWifi(found.code);
 };
 
@@ -567,11 +622,13 @@ if (outletSearchInput) {
             if (outletSearchAbortCtrl) outletSearchAbortCtrl.abort();
             outletSearchAbortCtrl = new AbortController();
 
-            fetch(`api/outlets.php?q=${encodeURIComponent(query)}`, { signal: outletSearchAbortCtrl.signal })
-                .then(res => res.json())
+            apiRequest(API_CONFIG.endpoints.outlets, {
+                params: { q: query },
+                noCache: true,
+                signal: outletSearchAbortCtrl.signal
+            })
                 .then(data => {
                     const list = data.outlets || [];
-                    list.forEach(o => outletStore.set(o.code, o));
                     renderOutletList(list);
                 })
                 .catch(err => {
@@ -598,12 +655,13 @@ if (geoBtn) {
             (pos) => {
                 const lat = pos.coords.latitude;
                 const lng = pos.coords.longitude;
-                fetch(`api/outlets.php?lat=${lat}&lng=${lng}`)
-                    .then(r => r.json())
+                apiRequest(API_CONFIG.endpoints.outlets, {
+                    params: { lat, lng },
+                    noCache: true
+                })
                     .then(data => {
                         geoBtn.innerHTML = '<span>✓ Lokasi Ditemukan (Urut Terdekat)</span>';
                         const list = data.outlets || [];
-                        list.forEach(o => outletStore.set(o.code, o));
                         AppState.outlets = list;
                         renderOutletList(list);
                     })
@@ -632,21 +690,14 @@ function fetchMenu(outletCode, forceRefresh = false) {
         AppState.menuForceRefreshAt = Date.now();
     }
 
-    fetch(`api/menu.php?outlet=${encodeURIComponent(outletCode)}&refresh=${forceRefresh ? 1 : 0}${forceRefresh ? `&_t=${Date.now()}` : ''}`)
-        .then(res => res.json())
+    apiRequest(API_CONFIG.endpoints.menu, {
+        params: {
+            outlet: outletCode,
+            refresh: forceRefresh ? 1 : 0
+        },
+        noCache: true
+    })
         .then(data => {
-            // Guard against temporary upstream glitch where 100% of items are marked sold-out on an open outlet
-            if (data && Array.isArray(data.items) && data.items.length > 5 && !data.isClosed) {
-                const avail = data.items.filter(i => !i.isSoldOut && !i.notCarried).length;
-                if (avail === 0 && Array.isArray(AppState.menu?.items) && AppState.menu.items.length > 0) {
-                    const prevAvail = AppState.menu.items.filter(i => !i.isSoldOut && !i.notCarried).length;
-                    if (prevAvail > 0) {
-                        showToast('⚠️ Sinkronisasi stok upstream sedang kendala, menggunakan cache stok aktif.');
-                        return;
-                    }
-                }
-            }
-
             // Guarantee bundling packages are never lost if stripped by upstream
             if (data && Array.isArray(data.items)) {
                 const hasBundles = data.items.some(i => i.category === 'Bundling' || i.isBundling);
@@ -682,7 +733,6 @@ function fetchMenu(outletCode, forceRefresh = false) {
                     if (!AppState.outlet.statusText || AppState.outlet.statusText === 'Buka') {
                         AppState.outlet.statusText = 'Tutup';
                     }
-                    outletStore.set(AppState.outlet.code, AppState.outlet);
                     updateOutletHeader();
                 }
             }
@@ -706,7 +756,6 @@ function fetchMenu(outletCode, forceRefresh = false) {
             if (AppState.outlet) {
                 AppState.outlet.isPremium = isPrem;
                 AppState.outlet.premium = isPrem;
-                outletStore.set(AppState.outlet.code, AppState.outlet);
                 updateOutletHeader();
                 if (isPrem) {
                     checkAndShowPremiumOutletAlert(AppState.outlet);
@@ -915,7 +964,7 @@ function renderMenu() {
                 if (outletClosed) {
                     badgeHtml = `<span class="stock-badge closed">✕ Outlet Tutup</span>`;
                 } else if (isSold) {
-                    badgeHtml = `<span class="stock-badge empty">✕ Habis di Outlet</span>`;
+                    badgeHtml = `<span class="stock-badge empty">✕ Habis / Sold Out</span>`;
                 } else {
                     badgeHtml = `<span class="stock-badge ready">● Stok Ready</span>`;
                 }
@@ -926,7 +975,7 @@ function renderMenu() {
                     btnText = 'Outlet Tutup';
                     btnDisabled = true;
                 } else if (isSold) {
-                    btnText = 'Stok Habis';
+                    btnText = 'Habis / Sold Out';
                     btnDisabled = true;
                 } else if (isBundle) {
                     btnText = 'Pilih Paket';
@@ -1789,9 +1838,16 @@ async function loadItemDetail(item, line) {
         const itemKey = item.key || item.id || '';
         const itemId = item.id || '';
         const forceRef = AppState.menuForceRefreshAt && (Date.now() - AppState.menuForceRefreshAt < 60000);
-        const url = `api/kopken/item?outlet=${encodeURIComponent(outletCode)}&code=${encodeURIComponent(itemCode)}&key=${encodeURIComponent(itemKey)}&id=${encodeURIComponent(itemId)}${forceRef ? '&refresh=1' : ''}&_t=${Date.now()}`;
-        const res = await fetch(url, { cache: 'no-store' });
-        const d = await res.json();
+        const d = await apiRequest(API_CONFIG.endpoints.item, {
+            params: {
+                outlet: outletCode,
+                code: itemCode,
+                key: itemKey,
+                id: itemId,
+                refresh: forceRef ? 1 : ''
+            },
+            noCache: true
+        });
         if (AppState.sheet !== sheet) return;
         if (d.isSoldOut) {
             closeSheet('productSheet');
@@ -1937,6 +1993,10 @@ function openProductModal(item, editIndex = null) {
         openSheet('outletSheet');
         return;
     }
+    if (item && (item.isSoldOut || item.notCarried)) {
+        showToast(`Maaf, ${item.name || 'menu ini'} sedang Habis / Sold Out di outlet ini.`);
+        return;
+    }
     AppState.selectedProduct = item;
     AppState.selectedQty = 1;
 
@@ -2047,6 +2107,8 @@ if (addToCartBtn) {
 
         const itemToAdd = {
             id: 'item_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+            productId: sh.item.id || null,
+            code: sh.item.code || '',
             key: sh.item.key || sh.item.id,
             name: sh.item.name,
             category: isFood ? 'Food' : (sh.item.category || 'Coffee'),
@@ -2286,8 +2348,29 @@ function renderCartItemsList() {
     `).join('');
 }
 
+function hideCheckoutStockError() {
+    const el = document.getElementById('checkoutStockAlert');
+    if (el) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+    }
+}
+
+function showCheckoutStockError(message, unavailableItems = []) {
+    const el = document.getElementById('checkoutStockAlert');
+    if (!el) return;
+    const safeEsc = (s) => String(s || '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+    const itemsHtml = Array.isArray(unavailableItems) && unavailableItems.length
+        ? `<ul style="margin:6px 0 0 18px;padding:0;font-weight:500">${unavailableItems.map(it => `<li><b>${safeEsc(it.name || '')}</b> — ${safeEsc(it.reason || 'Stok habis')}</li>`).join('')}</ul>`
+        : '';
+    el.innerHTML = `<div>⚠️ ${safeEsc(message || 'Pesanan tidak dapat diproses karena perubahan stok di outlet.')}</div>${itemsHtml}`;
+    el.style.display = 'block';
+    el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
 window.modifyCartQty = function(idx, change) {
     if (!AppState.cart[idx]) return;
+    hideCheckoutStockError();
     AppState.cart[idx].qty += change;
     if (AppState.cart[idx].qty <= 0) {
         AppState.cart.splice(idx, 1);
@@ -2301,6 +2384,7 @@ window.modifyCartQty = function(idx, change) {
 const floatingCart = document.getElementById('floatingCart');
 if (floatingCart) {
     floatingCart.addEventListener('click', () => {
+        hideCheckoutStockError();
         updateCartUI();
         openSheet('cartSheet');
     });
@@ -2314,6 +2398,7 @@ if (clearCartBtn) {
             AppState.hasPlasticBag = false;
             AppState.plasticBagQty = 1;
             localStorage.removeItem('kyuti_cart');
+            hideCheckoutStockError();
             updatePlasticBagUI();
             updateCartUI();
             showToast('Keranjang telah dikosongkan.');
@@ -2692,7 +2777,7 @@ function generateClientOrder({ custName, custPhone, notes, pickupTime }) {
 
 const checkoutWaBtn = document.getElementById('checkoutWaBtn');
 if (checkoutWaBtn) {
-    checkoutWaBtn.addEventListener('click', () => {
+    checkoutWaBtn.addEventListener('click', async () => {
         const whStatus = checkWebHoursStatusNow();
         if (!whStatus.isOpen) {
             openWebClosedModal();
@@ -2725,116 +2810,208 @@ if (checkoutWaBtn) {
             pickupTime = pickupTimeSelect.value || 'Sekarang';
         }
 
-        // Instant local order & format generation (0 delay, bulletproof)
-        const generated = generateClientOrder({
-            custName,
-            custPhone,
-            notes,
-            pickupTime
-        });
+        hideCheckoutStockError();
+        const origBtnHtml = checkoutWaBtn.innerHTML;
+        checkoutWaBtn.disabled = true;
+        checkoutWaBtn.style.opacity = '0.8';
+        checkoutWaBtn.innerHTML = '<span>⏳ Memeriksa stok terkini...</span>';
 
-        // 1. Immediately save order into local history
         try {
-            const history = JSON.parse(localStorage.getItem('kyuti_orders') || '[]');
-            history.unshift(generated.order);
-            localStorage.setItem('kyuti_orders', JSON.stringify(history.slice(0, 10)));
-        } catch (e) {
-            console.warn('Could not save order history:', e);
-        }
-
-        // 2. Clear cart
-        AppState.cart = [];
-        AppState.hasPlasticBag = false;
-        AppState.plasticBagQty = 1;
-        localStorage.removeItem('kyuti_cart');
-        updatePlasticBagUI();
-        updateCartUI();
-        closeSheet('cartSheet');
-
-        // 3. Prepare & show Order Success Modal
-        const successModalCode = document.getElementById('successModalCode');
-        const successModalName = document.getElementById('successModalName');
-        const successModalBag = document.getElementById('successModalBag');
-        const successModalTotal = document.getElementById('successModalTotal');
-        const successOpenWaBtn = document.getElementById('successOpenWaBtn');
-        const successCopyMsgBtn = document.getElementById('successCopyMsgBtn');
-        const successCopyMsgText = document.getElementById('successCopyMsgText');
-
-        if (successModalCode) successModalCode.textContent = generated.orderCode;
-        if (successModalName) successModalName.textContent = custName;
-        if (successModalBag) {
-            successModalBag.textContent = generated.plasticBagQty > 0 ? `${generated.plasticBagQty} pcs (+${formatRp(generated.plasticFee)})` : 'Tidak pakai';
-        }
-        if (successModalTotal) successModalTotal.textContent = formatRp(generated.grandTotal);
-        if (successOpenWaBtn) successOpenWaBtn.href = generated.waUrl;
-        const successModalTrackLink = document.getElementById('successModalTrackLink');
-        if (successModalTrackLink) successModalTrackLink.href = generated.trackUrl;
-
-        if (successCopyMsgBtn) {
-            successCopyMsgBtn.onclick = () => {
-                copyToClipboard(generated.waMessage, () => {
-                    if (successCopyMsgText) successCopyMsgText.textContent = '✓ Format Disalin!';
-                    showToast('✓ Format pesanan berhasil disalin ke clipboard!');
-                    setTimeout(() => {
-                        if (successCopyMsgText) successCopyMsgText.textContent = 'Salin Format Pesanan';
-                    }, 2500);
-                });
+            // 1. Validate live stock against current API before executing final checkout
+            const outletCode = AppState.outlet?.code || 'LA.CODEFIN';
+            const stockPayload = {
+                outletCode,
+                items: AppState.cart.map(c => ({
+                    id: c.id || null,
+                    productId: c.productId || null,
+                    key: c.key || '',
+                    code: c.code || '',
+                    name: c.name || '',
+                    isBundling: Boolean(c.isBundling || c.category === 'Bundling'),
+                    bundleChoices: c.bundleChoices || '',
+                    category: c.category || ''
+                }))
             };
-        }
 
-        openSheet('orderSuccessModal');
-        showToast(`✓ Pesanan ${generated.orderCode} berhasil dibuat! Membuka WhatsApp...`);
-
-        // 4. Redirect to WhatsApp via window.location.href (never blocked by mobile popup blockers!)
-        setTimeout(() => {
-            window.location.href = generated.waUrl;
-        }, 350);
-
-        // 5. Send order payload to server asynchronously (silent, non-blocking)
-        const serverPayload = {
-            orderCode: generated.orderCode,
-            customerName: custName,
-            customerPhone: custPhone,
-            outletCode: AppState.outlet?.code || 'LA.CODEFIN',
-            outletName: AppState.outlet?.name || 'Kopi Kenangan',
-            pickupTime: pickupTime,
-            pickupTimezone: AppState.pickupTimezone,
-            notes: notes,
-            plasticBag: generated.plasticBagQty > 0,
-            plasticBagQty: generated.plasticBagQty,
-            hasSingleItemFee: generated.hasSingleFee,
-            singleItemFee: generated.singleItemFee,
-            items: generated.order.items,
-            subtotal: generated.subtotal
-        };
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000);
-
-        fetch('api/order.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(serverPayload),
-            signal: controller.signal
-        })
-        .then(res => res.json())
-        .then(res => {
-            clearTimeout(timeoutId);
-            if (res.success && res.order) {
-                try {
-                    const h = JSON.parse(localStorage.getItem('kyuti_orders') || '[]');
-                    const idx = h.findIndex(o => o.orderCode === generated.orderCode);
-                    if (idx !== -1) {
-                        h[idx] = res.order;
-                        localStorage.setItem('kyuti_orders', JSON.stringify(h));
-                    }
-                } catch (err) {}
+            let stockCheck;
+            try {
+                stockCheck = await apiRequest(API_CONFIG.endpoints.stockCheck, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(stockPayload),
+                    noCache: true
+                });
+            } catch (stockErr) {
+                showCheckoutStockError(
+                    'Gagal memeriksa ketersediaan stok terkini ke server. Periksa koneksi internet Anda lalu coba lagi.',
+                    []
+                );
+                showToast('⚠️ Gagal mengecek stok terkini.');
+                return;
             }
-        })
-        .catch(err => {
-            clearTimeout(timeoutId);
-            console.log('Background server sync finished:', err?.name);
-        });
+
+            // Synchronize latest live menu & outlet status returned by stock check
+            if (stockCheck?.freshMenu && Array.isArray(stockCheck.freshMenu.items) && stockCheck.freshMenu.items.length > 0) {
+                const fresh = stockCheck.freshMenu;
+                fresh.items.forEach(item => {
+                    if (isDrinkBeverage(item.name) && (item.category === 'Food' || item.isFood)) {
+                        item.category = item.name.toLowerCase().includes('frappe') ? 'Frappe' : 'Coffee';
+                        item.isFood = false;
+                    }
+                });
+                AppState.menu = { ...(AppState.menu || {}), ...fresh };
+                if (typeof fresh.isClosed === 'boolean' && AppState.outlet) {
+                    AppState.outlet.canOrder = !fresh.isClosed;
+                    AppState.outlet.isOpen = !fresh.isClosed;
+                    if (fresh.isClosed && (!AppState.outlet.statusText || AppState.outlet.statusText === 'Buka')) {
+                        AppState.outlet.statusText = 'Tutup';
+                    }
+                    updateOutletHeader();
+                }
+                renderMenu();
+            }
+
+            if (!stockCheck || stockCheck.success === false) {
+                showCheckoutStockError(
+                    stockCheck?.message || 'Gagal memeriksa ketersediaan stok di outlet.',
+                    stockCheck?.unavailableItems || []
+                );
+                showToast('⚠️ Gagal memvalidasi stok pesanan.');
+                return;
+            }
+
+            if (stockCheck.valid === false) {
+                showCheckoutStockError(
+                    stockCheck.message || 'Beberapa menu di keranjang sudah habis / Sold Out.',
+                    stockCheck.unavailableItems || []
+                );
+                showToast(`⚠️ ${stockCheck.message || 'Stok item habis, checkout dibatalkan.'}`);
+                return;
+            }
+
+            // 2. Build order & WhatsApp message payload after stock validation passed
+            checkoutWaBtn.innerHTML = '<span>⏳ Memproses pesanan...</span>';
+            const generated = generateClientOrder({
+                custName,
+                custPhone,
+                notes,
+                pickupTime
+            });
+
+            const serverPayload = {
+                orderCode: generated.orderCode,
+                customerName: custName,
+                customerPhone: custPhone,
+                outletCode: outletCode,
+                outletName: AppState.outlet?.name || 'Kopi Kenangan',
+                pickupTime: pickupTime,
+                pickupTimezone: AppState.pickupTimezone,
+                notes: notes,
+                plasticBag: generated.plasticBagQty > 0,
+                plasticBagQty: generated.plasticBagQty,
+                hasSingleItemFee: generated.hasSingleFee,
+                singleItemFee: generated.singleItemFee,
+                items: generated.order.items,
+                subtotal: generated.subtotal
+            };
+
+            // 3. Submit order to backend (enforces server-side HTTP 409 stock rejection as final guard)
+            let serverOrder = null;
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 8000);
+            try {
+                const orderRes = await apiRequest(API_CONFIG.endpoints.order, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(serverPayload),
+                    signal: controller.signal,
+                    noCache: true
+                });
+                clearTimeout(timeoutId);
+
+                if (orderRes && (orderRes.httpStatus === 409 || (orderRes.success === false && Array.isArray(orderRes.unavailableItems) && orderRes.unavailableItems.length))) {
+                    showCheckoutStockError(
+                        orderRes.message || 'Pesanan dibatalkan karena stok menu baru saja habis.',
+                        orderRes.unavailableItems || []
+                    );
+                    showToast(`⚠️ ${orderRes.message || 'Stok item habis, checkout dibatalkan.'}`);
+                    fetchMenu(outletCode, true);
+                    return;
+                }
+
+                if (orderRes && orderRes.success && orderRes.order) {
+                    serverOrder = orderRes.order;
+                }
+            } catch (orderErr) {
+                clearTimeout(timeoutId);
+                console.log('Order endpoint fallback sync:', orderErr?.name);
+            }
+
+            // 4. Save order into local history
+            try {
+                const history = JSON.parse(localStorage.getItem('kyuti_orders') || '[]');
+                history.unshift(serverOrder || generated.order);
+                localStorage.setItem('kyuti_orders', JSON.stringify(history.slice(0, 10)));
+            } catch (e) {
+                console.warn('Could not save order history:', e);
+            }
+
+            // 5. Clear cart & hide alert
+            AppState.cart = [];
+            AppState.hasPlasticBag = false;
+            AppState.plasticBagQty = 1;
+            localStorage.removeItem('kyuti_cart');
+            hideCheckoutStockError();
+            updatePlasticBagUI();
+            updateCartUI();
+            closeSheet('cartSheet');
+
+            // 6. Prepare & show Order Success Modal
+            const successModalCode = document.getElementById('successModalCode');
+            const successModalName = document.getElementById('successModalName');
+            const successModalBag = document.getElementById('successModalBag');
+            const successModalTotal = document.getElementById('successModalTotal');
+            const successOpenWaBtn = document.getElementById('successOpenWaBtn');
+            const successCopyMsgBtn = document.getElementById('successCopyMsgBtn');
+            const successCopyMsgText = document.getElementById('successCopyMsgText');
+
+            if (successModalCode) successModalCode.textContent = generated.orderCode;
+            if (successModalName) successModalName.textContent = custName;
+            if (successModalBag) {
+                successModalBag.textContent = generated.plasticBagQty > 0 ? `${generated.plasticBagQty} pcs (+${formatRp(generated.plasticFee)})` : 'Tidak pakai';
+            }
+            if (successModalTotal) successModalTotal.textContent = formatRp(generated.grandTotal);
+            if (successOpenWaBtn) successOpenWaBtn.href = generated.waUrl;
+            const successModalTrackLink = document.getElementById('successModalTrackLink');
+            if (successModalTrackLink) successModalTrackLink.href = generated.trackUrl;
+
+            if (successCopyMsgBtn) {
+                successCopyMsgBtn.onclick = () => {
+                    copyToClipboard(generated.waMessage, () => {
+                        if (successCopyMsgText) successCopyMsgText.textContent = '✓ Format Disalin!';
+                        showToast('✓ Format pesanan berhasil disalin ke clipboard!');
+                        setTimeout(() => {
+                            if (successCopyMsgText) successCopyMsgText.textContent = 'Salin Format Pesanan';
+                        }, 2500);
+                    });
+                };
+            }
+
+            openSheet('orderSuccessModal');
+            showToast(`✓ Pesanan ${generated.orderCode} berhasil dibuat! Membuka WhatsApp...`);
+
+            // 7. Redirect to WhatsApp via window.location.href (never blocked by mobile popup blockers!)
+            setTimeout(() => {
+                window.location.href = generated.waUrl;
+            }, 350);
+        } finally {
+            checkoutWaBtn.disabled = false;
+            checkoutWaBtn.style.opacity = '1';
+            checkoutWaBtn.innerHTML = origBtnHtml;
+            if (isOutletClosed()) {
+                updateCartUI();
+            }
+        }
     });
 }
 
@@ -3373,8 +3550,10 @@ function initAdminPricingFeature() {
             passSubmitBtn.textContent = 'Memverifikasi...';
         }
 
-        fetch(`api/admin_pricing.php?code=${encodeURIComponent(code)}&_t=${Date.now()}`)
-            .then(res => res.json())
+        apiRequest(API_CONFIG.endpoints.adminPricing, {
+            params: { code },
+            noCache: true
+        })
             .then(res => {
                 if (res.success && res.data) {
                     adminPricingState.activePasscode = code;
@@ -3633,12 +3812,12 @@ function persistAdminPricingSettings(options = {}) {
         }
     };
 
-    return fetch('api/admin_pricing.php', {
+    return apiRequest(API_CONFIG.endpoints.adminPricing, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        noCache: true
     })
-        .then(r => r.json())
         .then(res => {
             if (res.success) {
                 AppState.singleItemFeeAmount = singleFee;
@@ -3721,8 +3900,10 @@ function loadAndOpenAdminPanel(code) {
     adminPricingState.activePasscode = code;
     sessionStorage.setItem('kyuti_admin_auth', '1');
     sessionStorage.setItem('kyuti_admin_code', code);
-    fetch(`api/admin_pricing.php?code=${encodeURIComponent(code)}&_t=${Date.now()}`)
-        .then(res => res.json())
+    apiRequest(API_CONFIG.endpoints.adminPricing, {
+        params: { code },
+        noCache: true
+    })
         .then(res => {
             if (res.success && res.data) {
                 populateAdminPricingForm(res.data, res.database);
@@ -4066,8 +4247,10 @@ const WIFI_DAILY_PASSWORDS = {
 async function fetchWifi(outletCode) {
     const code = outletCode || AppState.outlet?.code || 'LA.CODEFIN';
     try {
-        const res = await fetch(`api/kopken/wifi?outlet=${encodeURIComponent(code)}`);
-        const data = await res.json();
+        const data = await apiRequest(API_CONFIG.endpoints.wifi, {
+            params: { outlet: code },
+            noCache: true
+        });
         if (data && data.wifi) {
             updateWifiUI(data);
             return data.wifi;

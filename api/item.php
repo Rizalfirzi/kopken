@@ -9,15 +9,10 @@ header('Content-Type: application/json; charset=UTF-8');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
-// Short edge CDN cache so live outlet price changes propagate within 30s
+// No client/CDN HTTP caching so item prices and isSoldOut status always come fresh from backend/API
 if (!headers_sent()) {
-    $forceRefresh = isset($_GET['refresh']) && in_array(strtolower((string)$_GET['refresh']), ['1', 'true', 'yes'], true);
-    if ($forceRefresh) {
-        header('Cache-Control: private, no-cache, no-store, must-revalidate');
-        header('Pragma: no-cache');
-    } else {
-        header('Cache-Control: public, max-age=15, s-maxage=30, stale-while-revalidate=60');
-    }
+    header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
 }
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {

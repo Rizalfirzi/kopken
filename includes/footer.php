@@ -49,6 +49,7 @@ window.INITIAL_DATA = {
     addons: <?= json_encode(config('addons', []), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
     wifi: <?= json_encode($initialWifi ?? null, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>,
     webHours: <?= json_encode(getWebHoursState(), JSON_UNESCAPED_UNICODE) ?>,
+    apiBaseUrl: <?= json_encode(rtrim(config('api_base_url', 'https://kopkenapi.swamptechnology.id/api'), '/'), JSON_UNESCAPED_SLASHES) ?>,
     reviewsUrl: 'api/reviews.php'
 };
 </script>
@@ -56,7 +57,7 @@ window.INITIAL_DATA = {
 <!-- Native App Script with Cache Buster -->
 <?php
 $jsFile = __DIR__ . '/../assets/js/app.js';
-$jsVer = config('version', '2.3.2') . '.' . (file_exists($jsFile) ? substr(md5_file($jsFile), 0, 8) : time());
+$jsVer = config('version', '2.4.0') . '.' . (file_exists($jsFile) ? substr(md5_file($jsFile), 0, 8) : time());
 ?>
 <script src="assets/js/app.js?v=<?= $jsVer ?>"></script>
 

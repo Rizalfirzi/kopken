@@ -22,6 +22,11 @@ if (preg_match('#^/api/kopken/item/?$#', $uri)) {
     exit;
 }
 
+if (preg_match('#^/api/kopken/stock/?$#', $uri)) {
+    require __DIR__ . '/api/stock.php';
+    exit;
+}
+
 if (preg_match('#^/api/kopken/wifi/?$#', $uri)) {
     require __DIR__ . '/api/wifi.php';
     exit;
