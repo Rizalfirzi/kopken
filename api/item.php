@@ -9,14 +9,14 @@ header('Content-Type: application/json; charset=UTF-8');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
-// Cache item details on edge CDN for 5 minutes
+// Short edge CDN cache so live outlet price changes propagate within 30s
 if (!headers_sent()) {
     $forceRefresh = isset($_GET['refresh']) && in_array(strtolower((string)$_GET['refresh']), ['1', 'true', 'yes'], true);
     if ($forceRefresh) {
         header('Cache-Control: private, no-cache, no-store, must-revalidate');
         header('Pragma: no-cache');
     } else {
-        header('Cache-Control: public, max-age=60, s-maxage=300, stale-while-revalidate=600');
+        header('Cache-Control: public, max-age=15, s-maxage=30, stale-while-revalidate=60');
     }
 }
 
@@ -31,9 +31,11 @@ try {
     $outlet = trim($_GET['outlet'] ?? $_GET['outletCode'] ?? config('store.default_outlet', 'LA.CODEFIN'));
     $code = trim($_GET['code'] ?? '');
     $key = trim($_GET['key'] ?? '');
+    $productId = trim((string)($_GET['id'] ?? $_GET['product_id'] ?? ''));
+    $forceRefresh = isset($_GET['refresh']) && in_array(strtolower((string)$_GET['refresh']), ['1', 'true', 'yes'], true);
 
     $api = new KopiKenanganApi();
-    $result = $api->getItemDetails($outlet, $code, $key);
+    $result = $api->getItemDetails($outlet, $code, $key, $productId, $forceRefresh);
 
     echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 } catch (Throwable $e) {

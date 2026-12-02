@@ -628,6 +628,9 @@ if (geoBtn) {
 function fetchMenu(outletCode, forceRefresh = false) {
     const refreshBtn = document.getElementById('refreshStockBtn');
     if (refreshBtn) refreshBtn.classList.add('spinning');
+    if (forceRefresh) {
+        AppState.menuForceRefreshAt = Date.now();
+    }
 
     fetch(`api/menu.php?outlet=${encodeURIComponent(outletCode)}&refresh=${forceRefresh ? 1 : 0}${forceRefresh ? `&_t=${Date.now()}` : ''}`)
         .then(res => res.json())
@@ -1016,21 +1019,28 @@ function isBundlingFoodItem(name) {
     return /croissant|panini|toast|bread|cookie|donut|bagel|puff|bake|srikaya|roti/i.test(n);
 }
 
-function isDrinkBeverage(name) {
+function isDefiniteBakeryFoodName(name) {
     if (!name) return false;
+    const n = String(name).toLowerCase().trim();
+    if (BUNDLING_FOOD_ITEMS.has(n)) return true;
+    if (/puff|croissant|panini|toast|bread|roti|donut|bagel|bungeoppang|nugget|nasi|chicken|spaghetti|pasta|danish|snack|pie|bolognese|carbonara|aglio|meal|srikaya|soft\s*bake/i.test(n)) {
+        return true;
+    }
+    return /cookie/i.test(n) && !/frappe|shake|drink|latte|cheesecake|cheesycake|chiller|milk/i.test(n);
+}
+
+function isDrinkBeverage(name) {
+    if (!name || isDefiniteBakeryFoodName(name)) return false;
     return /latte|frappe|coffee|kopi|espresso|americano|cappuccino|macchiato|tea|matcha|shake|freeze|lemonade|chocolate|choco|boba|drink|susu|avocado|hibiscus|babyccino|cold\s*brew|bluebericano|strawbericano|cheesecake|cheesycake|chiller|speculoos|cloud|float|blend|shaken/i.test(String(name));
 }
 
 function isFoodItem(item) {
     if (!item) return false;
     const name = (typeof item === 'string' ? item : (item.name || item.key || '')).toLowerCase().trim();
-    // 1. Any drink/beverage is 100% NEVER a food item!
+    // 1. Definite bakery/pastry/meals always beat drink flavor keywords (e.g. Choco Cream Long Bread, Chocolate Choux Puff)
+    if (isDefiniteBakeryFoodName(name)) return true;
+    // 2. Any drink/beverage is 100% NEVER a food item!
     if (isDrinkBeverage(name)) return false;
-    // 2. Specific bundling food items
-    if (BUNDLING_FOOD_ITEMS.has(name)) return true;
-    // 3. Definite food/bakery/meals
-    if (/puff|croissant|panini|toast|bread|roti|donut|bagel|bungeoppang|nugget|nasi|chicken|spaghetti|pasta|danish|snack|pie|bolognese|carbonara|aglio|meal/i.test(name)) return true;
-    if (/cookie|soft\s*bake/i.test(name) && !/frappe|shake|drink|latte/i.test(name)) return true;
     if (typeof item !== 'string') {
         if (item.isFood) return true;
         const cat = (item.category || '').toLowerCase();
@@ -1585,7 +1595,7 @@ function availableAddons() {
     const sh = AppState.sheet;
     if (!sh) return [];
     const allowed = sh.comboAddons && sh.prices ? new Set(sh.comboAddons[comboKey(sh.sel)] || []) : null;
-    const list = (sh.addons && sh.addons.length) ? sh.addons : defaultAddons(sh.item);
+    const list = (sh.addons && sh.addons.length) ? sh.addons : (sh.fromLiveApi ? [] : defaultAddons(sh.item));
     return list
         .map((a) => ({ ...a, values: a.id === 'extras' || !allowed ? a.values : a.values.filter((v) => allowed.has(v.id)) }))
         .filter((a) => a.values && a.values.length);
@@ -1609,9 +1619,9 @@ function unitPrice(sel = AppState.sheet?.sel) {
     const sh = AppState.sheet;
     if (!sh || !sh.item) return 0;
     const { item, prices } = sh;
-    if (prices) {
+    if (prices && Object.keys(prices).length) {
         const key = comboKey(sel);
-        if (prices[key] != null) return prices[key];
+        return prices[key] != null ? prices[key] : null;
     }
     const isNoLarge = Boolean(item.noLarge) ||
         (item.name && item.name.toLowerCase().includes('butterscotch sea salt crumble')) ||
@@ -1619,10 +1629,9 @@ function unitPrice(sel = AppState.sheet?.sel) {
 
     const isLarge = !isNoLarge && (sel?.size === 'Large' || sel?.['size'] === 'Large' || Object.values(sel || {}).includes('Large'));
     if (isLarge) {
-        if (item.largePrice && (!prices || !Object.keys(prices).length)) return item.largePrice;
+        if (item.largePrice) return item.largePrice;
         // Rumus Kedai Kyuti: (harga asli Large - 50%) + Fee
-        const isPrem = Boolean(AppState.outlet?.isPremium || AppState.menu?.premium);
-        const origLarge = Number(item.largeBase || item.largeNormal || (item.normalPrice ? (item.normalPrice >= 26000 ? item.normalPrice + 8000 : item.normalPrice + 6000) : 0));
+        const origLarge = Number(item.largeBase || item.largeNormal || (item.normalPrice ? (item.normalPrice + (item.normalPrice >= 26000 ? 9000 : 8000)) : 0));
         const defFee = Number(adminPricingState?.defaultMarkup ?? window.INITIAL_DATA?.pricing?.defaultMarkup ?? 5000);
         const catMarkup = Number(adminPricingState?.categoryMarkups?.[item.category] ?? window.INITIAL_DATA?.pricing?.categoryMarkups?.[item.category] ?? defFee);
         const overrides = adminPricingState?.itemMarkupOverrides || window.INITIAL_DATA?.pricing?.itemMarkupOverrides || {};
@@ -1632,7 +1641,7 @@ function unitPrice(sel = AppState.sheet?.sel) {
             const discPercent = Number(adminPricingState?.discountPercent ?? window.INITIAL_DATA?.pricing?.discountPercent ?? 50);
             return Math.round((origLarge * (1 - (discPercent / 100))) + largeFee);
         }
-        return (item.price || 0) + 3500;
+        return (item.price || 0) + 4000;
     }
     return item.price;
 }
@@ -1643,9 +1652,9 @@ function normalPrice(sel = AppState.sheet?.sel) {
     if (!sh || !sh.item) return null;
     if (isFoodItem(sh.item)) return null;
     const { item, normals, prices } = sh;
-    if (prices && normals) {
+    if (prices && Object.keys(prices).length && normals) {
         const key = comboKey(sel);
-        if (normals[key] != null) return normals[key];
+        return normals[key] != null ? normals[key] : null;
     }
     const isNoLarge = Boolean(item.noLarge) ||
         (item.name && item.name.toLowerCase().includes('butterscotch sea salt crumble')) ||
@@ -1653,12 +1662,9 @@ function normalPrice(sel = AppState.sheet?.sel) {
 
     const isLarge = !isNoLarge && (sel?.size === 'Large' || sel?.['size'] === 'Large' || Object.values(sel || {}).includes('Large'));
     if (isLarge) {
-        const isPrem = Boolean(AppState.outlet?.isPremium || AppState.menu?.premium);
         if (item.largeNormal) return item.largeNormal;
         if (item.largeBase) return item.largeBase;
-        const isKKM = (item.name && item.name.toLowerCase().includes('kenangan mantan')) || (item.key && item.key.toLowerCase().includes('kenanganmantan'));
-        if (isKKM) return isPrem ? 28000 : 25000;
-        return item.normalPrice ? (item.normalPrice >= 26000 ? item.normalPrice + 8000 : item.normalPrice + (isPrem ? 7000 : 6000)) : null;
+        return item.normalPrice ? (item.normalPrice + (item.normalPrice >= 26000 ? 9000 : 8000)) : null;
     }
     return item.normalPrice || null;
 }
@@ -1684,6 +1690,7 @@ function ensureValidCombo(changedGroup) {
 function selectOption(gid, vid) {
     if (!AppState.sheet) return;
     AppState.sheet.sel[gid] = vid;
+    AppState.sheet.userInteracted = true;
     ensureValidCombo(gid);
     renderOptions();
 }
@@ -1757,8 +1764,10 @@ function renderOptions() {
     }
 
     if (addToCartBtn) {
-        addToCartBtn.innerHTML = `<span>Tambahkan ke Keranjang • ${formatRp(price * sh.qty)}</span>`;
-        addToCartBtn.disabled = base == null;
+        addToCartBtn.innerHTML = sh.loading
+            ? `<span>Cek harga terbaru... • ${formatRp(price * sh.qty)}</span>`
+            : `<span>Tambahkan ke Keranjang • ${formatRp(price * sh.qty)}</span>`;
+        addToCartBtn.disabled = Boolean(sh.loading) || base == null;
     }
 }
 
@@ -1778,16 +1787,51 @@ async function loadItemDetail(item, line) {
         const outletCode = AppState.outlet?.code || 'LA.CODEFIN';
         const itemCode = item.code || '';
         const itemKey = item.key || item.id || '';
-        const res = await fetch(`api/kopken/item?outlet=${encodeURIComponent(outletCode)}&code=${encodeURIComponent(itemCode)}&key=${encodeURIComponent(itemKey)}&_t=${Date.now()}`, { cache: 'no-store' });
+        const itemId = item.id || '';
+        const forceRef = AppState.menuForceRefreshAt && (Date.now() - AppState.menuForceRefreshAt < 60000);
+        const url = `api/kopken/item?outlet=${encodeURIComponent(outletCode)}&code=${encodeURIComponent(itemCode)}&key=${encodeURIComponent(itemKey)}&id=${encodeURIComponent(itemId)}${forceRef ? '&refresh=1' : ''}&_t=${Date.now()}`;
+        const res = await fetch(url, { cache: 'no-store' });
         const d = await res.json();
         if (AppState.sheet !== sheet) return;
         if (d.isSoldOut) {
             closeSheet('productSheet');
             item.isSoldOut = true;
+            renderMenu();
             showToast(`Maaf, ${item.name} sedang habis di outlet ini.`);
             return;
         }
+        sheet.fromLiveApi = Boolean(d.fromLiveApi);
+        if (d.liveSummary) {
+            let menuChanged = false;
+            if (d.liveSummary.price && item.price !== d.liveSummary.price) {
+                item.price = d.liveSummary.price;
+                menuChanged = true;
+            }
+            if (d.liveSummary.normalPrice != null) {
+                item.normalPrice = d.liveSummary.normalPrice;
+            }
+            if (d.liveSummary.largePrice != null) {
+                item.largePrice = d.liveSummary.largePrice;
+            }
+            if (d.liveSummary.largeNormal != null) {
+                item.largeNormal = d.liveSummary.largeNormal;
+                item.largeBase = d.liveSummary.largeNormal;
+            }
+            if (typeof d.liveSummary.noLarge === 'boolean') {
+                item.noLarge = d.liveSummary.noLarge;
+            }
+            if (menuChanged) renderMenu();
+        }
         if (d.groups?.length && d.prices && Object.keys(d.prices).length) {
+            // Preserve user's early clicks (e.g. clicking 'Large' while API was loading)
+            const prevSelectedTexts = [];
+            if (sheet.userInteracted && sheet.groups?.length) {
+                for (const og of sheet.groups) {
+                    const ov = og.values?.find(x => x.id === sheet.sel?.[og.id]);
+                    if (ov?.text) prevSelectedTexts.push({ group: og.name, value: ov.text });
+                }
+            }
+
             const isNoLarge = Boolean(item.noLarge) ||
                 (item.name && item.name.toLowerCase().includes('butterscotch sea salt crumble')) ||
                 (item.key && item.key.toLowerCase().includes('butterscotchseasaltcrumble'));
@@ -1814,12 +1858,22 @@ async function loadItemDetail(item, line) {
             sheet.normals = d.normals || null;
             sheet.sel = {};
             for (const g of sheet.groups) sheet.sel[g.id] = g.default;
-            sheet.addons = [...(d.addons || [])];
+            if (Array.isArray(d.addons)) {
+                sheet.addons = d.addons;
+            }
             sheet.comboAddons = d.comboAddons && Object.keys(d.comboAddons).length ? d.comboAddons : null;
             sheet.picked = new Set();
-            if (line) restoreSelection(line.choices);
+            if (line) {
+                restoreSelection(line.choices);
+            } else if (prevSelectedTexts.length) {
+                for (const ps of prevSelectedTexts) {
+                    const ng = sheet.groups.find(g => (GROUP_LABELS[g.name] || g.name) === (GROUP_LABELS[ps.group] || ps.group) || g.key === ps.group.toLowerCase());
+                    const nv = ng?.values?.find(v => v.text.toLowerCase() === ps.value.toLowerCase());
+                    if (ng && nv) sheet.sel[ng.id] = nv.id;
+                }
+            }
             ensureValidCombo();
-        } else if (d.addons && Array.isArray(d.addons) && d.addons.length) {
+        } else if (Array.isArray(d.addons) && (d.fromLiveApi || d.addons.length)) {
             sheet.addons = d.addons;
         }
         if (d.desc && !item.desc) {
@@ -1922,7 +1976,7 @@ function openProductModal(item, editIndex = null) {
     openSheet('productSheet');
 
     // Live variants, prices & addons straight from outlet
-    if (item.code && AppState.outlet?.code) {
+    if ((item.code || item.id) && AppState.outlet?.code) {
         loadItemDetail(item);
     }
 }
@@ -1988,6 +2042,8 @@ if (addToCartBtn) {
         const tempVal = isFood ? '' : (choices.find(c => c.group.toLowerCase().includes('temp') || c.group.toLowerCase().includes('suhu'))?.value || '');
         const iceVal = isFood ? '' : (choices.find(c => c.group.toLowerCase().includes('ice') || c.group.toLowerCase().includes('es'))?.value || '');
         const sugarVal = isFood ? '' : (choices.find(c => c.group.toLowerCase().includes('sugar') || c.group.toLowerCase().includes('gula'))?.value || '');
+        const beansVal = isFood ? '' : (choices.find(c => c.group.toLowerCase().includes('bean') || c.group.toLowerCase().includes('biji'))?.value || '');
+        const milkVal = isFood ? '' : (choices.find(c => c.group.toLowerCase().includes('milk') || c.group.toLowerCase().includes('susu'))?.value || '');
 
         const itemToAdd = {
             id: 'item_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
@@ -2002,6 +2058,8 @@ if (addToCartBtn) {
             temp: tempVal,
             ice: iceVal,
             sugar: sugarVal,
+            beans: beansVal,
+            milk: milkVal,
             choices: isFood ? pickedAddons : allChoices,
             variantText: isFood ? '' : optionText(choices),
             optionsText: isFood ? optionText(pickedAddons) : optionText(allChoices),
@@ -2535,6 +2593,8 @@ function generateClientOrder({ custName, custPhone, notes, pickupTime }) {
             const options = [];
             if (item.size) options.push(item.size);
             if (item.temp) options.push(item.temp);
+            if (item.beans && item.beans.toLowerCase() !== 'kenangan blend') options.push(item.beans);
+            if (item.milk && item.milk.toLowerCase() !== 'milk') options.push(item.milk);
             if (item.ice) options.push(item.ice);
             if (item.sugar) options.push(item.sugar);
             if (options.length) optStr = ` (${options.join(', ')})`;

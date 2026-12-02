@@ -306,6 +306,7 @@ class KopiKenanganApi
 
         if ($forceRefresh) {
             $this->deleteCache($cacheKey);
+            $this->deleteCache('live_v2_sizes_' . preg_replace('/[^A-Za-z0-9_-]/', '_', $outletCode));
             $cached = null;
         } else {
             $cached = $this->getCache($cacheKey, $this->stockTtl);
@@ -361,12 +362,229 @@ class KopiKenanganApi
     }
 
     /**
+     * Check whether a drink/product only comes in Regular size (no Large size).
+     */
+    protected function isRegularOnlyProduct(string $name, string $key = '', array $ref = []): bool
+    {
+        if (!empty($ref['noLarge'])) {
+            return true;
+        }
+
+        $regularOnlyList = config('store.regular_only_items', [
+            'Butterscotch Sea Salt Crumble',
+            'butterscotchseasaltcrumble',
+        ]);
+        $extraNoLarge = [
+            'airmineral',
+            'babyccino',
+            'steepcoffeebrewed',
+            'dripbagcoffeebrewed',
+            'chamomiletea',
+            'earlgreytea',
+            'jasminegreentea',
+            'englishbreakfasttea',
+        ];
+
+        $normName = strtolower(preg_replace('/[^a-z0-9]/', '', $name));
+        $normKey = strtolower(preg_replace('/[^a-z0-9]/', '', $key));
+
+        foreach ($regularOnlyList as $regItem) {
+            $normReg = strtolower(preg_replace('/[^a-z0-9]/', '', (string)$regItem));
+            if ($normReg !== '' && ($normName === $normReg || $normKey === $normReg || str_contains($normName, $normReg) || str_contains($normKey, $normReg))) {
+                return true;
+            }
+        }
+        foreach ($extraNoLarge as $regSlug) {
+            if ($normName === $regSlug || $normKey === $regSlug) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Resolve fee, Large-specific fee, discount percent, and manual fixed overrides for an item.
+     */
+    protected function resolveItemPricingRules(string $name, string $key, string $category, bool $isFood): array
+    {
+        $discountPercent = (float) config('pricing.discount_percent', 50);
+        $defaultMarkup = (float) config('pricing.default_markup', 5000);
+        $categoryMarkups = config('pricing.category_markups', []);
+        $itemMarkupOverrides = config('pricing.item_markup_overrides', []);
+        $priceOverrides = config('pricing.price_overrides', []);
+
+        $normKey = strtolower(str_replace([' ', '_', '-'], '', $key));
+        $normName = strtolower(str_replace([' ', '_', '-'], '', $name));
+
+        $fee = null;
+        foreach ($itemMarkupOverrides as $oKey => $oFee) {
+            if (preg_match('/\(large\)$/i', trim((string)$oKey))) {
+                continue;
+            }
+            $normOK = strtolower(str_replace([' ', '_', '-'], '', (string)$oKey));
+            if (
+                $oKey === $key ||
+                $oKey === $name ||
+                $normOK === $normKey ||
+                $normOK === $normName ||
+                ($normOK !== '' && (str_contains($normName, $normOK) || ($normKey !== '' && str_contains($normKey, $normOK))))
+            ) {
+                $fee = (float) $oFee;
+                break;
+            }
+        }
+
+        if ($fee === null) {
+            $catLower = strtolower($category);
+            foreach ($categoryMarkups as $cKey => $cFee) {
+                $cLower = strtolower($cKey);
+                if ($cKey === $category || $cLower === $catLower) {
+                    $fee = (float) $cFee;
+                    break;
+                }
+                if (($cLower === 'food' || $cLower === 'makanan') && ($isFood || $catLower === 'food')) {
+                    $fee = (float) $cFee;
+                    break;
+                }
+                if (($cLower === 'minuman' || $cLower === 'drinks' || $cLower === 'beverage') && !$isFood && $catLower !== 'food') {
+                    $fee = (float) $cFee;
+                    break;
+                }
+            }
+        }
+
+        if ($fee === null) {
+            $fee = $defaultMarkup;
+        }
+
+        $largeFee = null;
+        $largeKey = $name . ' (Large)';
+        $normLargeKey = strtolower(str_replace([' ', '_', '-', '(', ')'], '', $largeKey));
+
+        foreach ($itemMarkupOverrides as $oKey => $oFee) {
+            $oKeyStr = trim((string)$oKey);
+            if (preg_match('/\(large\)$/i', $oKeyStr)) {
+                $normOK = strtolower(str_replace([' ', '_', '-', '(', ')'], '', $oKeyStr));
+                $basePart = trim(preg_replace('/\(large\)$/i', '', $oKeyStr));
+                $normBasePart = strtolower(str_replace([' ', '_', '-', '(', ')'], '', $basePart));
+
+                if (
+                    strtolower($oKeyStr) === strtolower($largeKey) ||
+                    $normOK === $normLargeKey ||
+                    ($normBasePart !== '' && (
+                        $normBasePart === $normKey ||
+                        $normBasePart === $normName ||
+                        str_contains($normName, $normBasePart) ||
+                        ($normName !== '' && str_contains($normBasePart, $normName))
+                    ))
+                ) {
+                    $largeFee = (float) $oFee;
+                    break;
+                }
+            }
+        }
+
+        $regOverride = null;
+        foreach ($priceOverrides as $pKey => $pPrice) {
+            if (preg_match('/\(large\)$/i', trim((string)$pKey))) {
+                continue;
+            }
+            $normPK = strtolower(str_replace([' ', '_', '-'], '', (string)$pKey));
+            if ($pKey === $key || $pKey === $name || $normPK === $normKey || $normPK === $normName) {
+                $regOverride = (float) $pPrice;
+                break;
+            }
+        }
+
+        $largeOverride = isset($priceOverrides[$largeKey]) ? (float) $priceOverrides[$largeKey] : null;
+
+        return [
+            'discountPercent' => $discountPercent,
+            'fee' => $fee,
+            'largeFee' => ($largeFee !== null) ? $largeFee : $fee,
+            'regOverride' => $regOverride,
+            'largeOverride' => $largeOverride,
+        ];
+    }
+
+    /**
+     * Load cached live per-outlet Regular & Large normal prices captured from v2 product options.
+     */
+    protected function getLiveV2SizesCache(string $outletCode): array
+    {
+        $key = 'live_v2_sizes_' . preg_replace('/[^A-Za-z0-9_-]/', '_', $outletCode);
+        return $this->getCache($key, 300) ?? [];
+    }
+
+    /**
+     * Save live Regular & Large normal prices from v2 product options so menu list stays synced.
+     */
+    protected function saveLiveV2SizePrice(string $outletCode, string $productId, float $regNormal, float $largeNormal, bool $noLarge): void
+    {
+        if ($productId === '') {
+            return;
+        }
+        $key = 'live_v2_sizes_' . preg_replace('/[^A-Za-z0-9_-]/', '_', $outletCode);
+        $map = $this->getCache($key, 300) ?? [];
+        $map[$productId] = [
+            'regNormal' => $regNormal,
+            'largeNormal' => $largeNormal,
+            'noLarge' => $noLarge,
+            'updatedAt' => time(),
+        ];
+        $this->setCache($key, $map);
+    }
+
+    /**
+     * Estimate current Large normal price when only live Regular normal price and static reference exist.
+     */
+    protected function inferAdjustedLargeNormal(float $liveRegNormal, float $refRegNormal, float $refLargeNormal): float
+    {
+        if ($liveRegNormal <= 0) {
+            return $refLargeNormal;
+        }
+        if ($refRegNormal > 0 && $refLargeNormal > $refRegNormal) {
+            $delta = $liveRegNormal - $refRegNormal;
+            if (abs($delta) < 1) {
+                return $refLargeNormal;
+            }
+            // Small increase across all stores (~+1k Regular -> ~+2k Large)
+            if ($delta > 0 && $delta <= 4000) {
+                return $refLargeNormal + ($delta * 2);
+            }
+            // Premium outlet pricing or larger tier shift: preserve Regular-to-Large spread
+            return $liveRegNormal + ($refLargeNormal - $refRegNormal);
+        }
+        if ($refLargeNormal > $liveRegNormal) {
+            return $refLargeNormal;
+        }
+        return $liveRegNormal + (($liveRegNormal >= 26000) ? 9000.0 : 8000.0);
+    }
+
+    /**
+     * Check if a product name explicitly describes a solid bakery/meal food item (beats flavor words like choco/susu)
+     */
+    protected function isDefiniteBakeryOrMealName(string $name): bool
+    {
+        $name = strtolower(trim($name));
+        if ($name === '') return false;
+        if (preg_match('/puff|croissant|panini|toast|bread|roti|donut|bagel|bungeoppang|nugget|nasi|chicken|spaghetti|pasta|danish|snack|pie|bolognese|carbonara|aglio|meal|srikaya|soft\s*bake/i', $name)) {
+            return true;
+        }
+        if (preg_match('/cookie/i', $name) && !preg_match('/frappe|shake|drink|latte|cheesecake|cheesycake|chiller|milk/i', $name)) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * Check if a product is a beverage/drink (100% NEVER a food item)
      */
     public function isDrinkBeverage(string $name): bool
     {
         $name = strtolower(trim($name));
-        if ($name === '') return false;
+        if ($name === '' || $this->isDefiniteBakeryOrMealName($name)) return false;
         return (bool) preg_match('/latte|frappe|coffee|kopi|espresso|americano|cappuccino|macchiato|tea|matcha|shake|freeze|lemonade|chocolate|choco|boba|drink|susu|avocado|hibiscus|babyccino|cold\s*brew|bluebericano|strawbericano|cheesecake|cheesycake|chiller|speculoos|cloud|float|blend|shaken/i', $name);
     }
 
@@ -378,19 +596,14 @@ class KopiKenanganApi
         $name = strtolower(trim($name));
         if ($name === '') return false;
 
-        // 1. Any drink/beverage is 100% NEVER a food item!
+        // 1. Definite bakery/pastry/meal form always wins over flavor keywords (e.g. Choco Cream Long Bread, Chocolate Choux Puff)
+        if ($this->isDefiniteBakeryOrMealName($name)) {
+            return true;
+        }
+
+        // 2. Any drink/beverage is 100% NEVER a food item!
         if ($this->isDrinkBeverage($name)) {
             return false;
-        }
-
-        // 2. Definite food products: bakery, toast, bread, pastry, meals
-        if (preg_match('/puff|croissant|panini|toast|bread|roti|donut|bagel|bungeoppang|nugget|nasi|chicken|spaghetti|pasta|danish|pie|bolognese|carbonara|aglio|meal/i', $name)) {
-            return true;
-        }
-
-        // 3. Cookie or Soft Bake only if not a drink
-        if (preg_match('/cookie|soft\s*bake/i', $name)) {
-            return true;
         }
 
         $cLower = strtolower(trim($category));
@@ -413,8 +626,16 @@ class KopiKenanganApi
             return 'Food';
         }
 
-        // Frappe items
-        if (str_contains($name, 'frappe') || str_contains($name, 'freeze') || str_contains($name, 'chiller') || str_contains($name, 'shake') || str_contains($norm, 'oreoshake')) {
+        // Explicit client overrides
+        if ($norm === 'duashoticedshaken' || str_contains($norm, 'duashoticedshaken')) {
+            return 'Coffee';
+        }
+        if ($norm === 'oreoshake' || str_contains($norm, 'oreoshake')) {
+            return 'Non Coffee';
+        }
+
+        // Frappe items (avoid matching "shaken")
+        if (str_contains($name, 'frappe') || str_contains($name, 'freeze') || str_contains($name, 'chiller') || preg_match('/\bshake\b/', $name)) {
             return 'Frappe';
         }
 
@@ -489,6 +710,7 @@ class KopiKenanganApi
             if ($norm !== '') $masterMap[$norm] = $mi;
         }
 
+        $liveV2Sizes = $this->getLiveV2SizesCache($outletCode);
         $liveItems = [];
         $seen = [];
         $kkmSinglePrice = null;
@@ -616,8 +838,23 @@ class KopiKenanganApi
                 // Category classification (Revisi: Dua Shot Iced Shaken -> Coffee, Oreo Shake -> Non Coffee, Frappe -> Frappe, Cheesecake -> Frappe/Coffee)
                 $itemCat = $this->determineItemCategory($name, $catName);
 
-                $origLargeBase = (float)($ref['largeBase'] ?? $ref['largeNormal'] ?? 0);
-                $hasNoLarge = $isFoodItem || !empty($ref['noLarge']) || str_contains($normProduct, 'butterscotchseasaltcrumble');
+                $hasNoLarge = $isFoodItem || $this->isRegularOnlyProduct($name, $normProduct, $ref ?? []);
+                $v2Cached = $liveV2Sizes[$pid] ?? null;
+
+                if ($v2Cached && isset($v2Cached['noLarge'])) {
+                    $hasNoLarge = $hasNoLarge || !empty($v2Cached['noLarge']);
+                }
+
+                $origLargeBase = 0.0;
+                if (!$hasNoLarge) {
+                    if ($v2Cached && !empty($v2Cached['largeNormal']) && (float)$v2Cached['largeNormal'] > $origNormal) {
+                        $origLargeBase = (float)$v2Cached['largeNormal'];
+                    } elseif ($ref) {
+                        $refReg = (float)($ref['normalPrice'] ?? $ref['outletPrice'] ?? 0);
+                        $refLrg = (float)($ref['largeBase'] ?? $ref['largeNormal'] ?? 0);
+                        $origLargeBase = $this->inferAdjustedLargeNormal($origNormal, $refReg, $refLrg);
+                    }
+                }
 
                 $liveItems[] = [
                     'id' => $p['id'] ?? null,
@@ -631,7 +868,7 @@ class KopiKenanganApi
                     'normalPrice' => $isFoodItem ? 0 : $origNormal,
                     'largeBase' => (!$hasNoLarge && $origLargeBase > 0) ? $origLargeBase : null,
                     'largeNormal' => (!$hasNoLarge && $origLargeBase > 0) ? $origLargeBase : null,
-                    'largePrice' => (!$hasNoLarge && !empty($ref['largePrice'])) ? (float)$ref['largePrice'] : null,
+                    'largePrice' => null,
                     'noLarge' => $hasNoLarge,
                     'isSoldOut' => !empty($p['is_sold_out']),
                     'notCarried' => false,
@@ -641,12 +878,12 @@ class KopiKenanganApi
                         'temps' => [],
                         'ices' => [],
                         'sugars' => []
-                    ] : ($ref['options'] ?? [
+                    ] : [
                         'sizes' => $hasNoLarge ? ['Regular'] : ['Regular', 'Large'],
-                        'temps' => ['Ice', 'Hot'],
-                        'ices' => ['Normal Ice', 'Less Ice', 'No Ice'],
-                        'sugars' => ['Normal Sugar', 'Less Sugar', 'No Sugar']
-                    ])
+                        'temps' => (stripos($name, 'frappe') !== false || stripos($name, 'bericano') !== false) ? ['Ice'] : ($ref['options']['temps'] ?? ['Ice', 'Hot']),
+                        'ices' => $ref['options']['ices'] ?? ['Normal Ice', 'Less Ice', 'No Ice'],
+                        'sugars' => $ref['options']['sugars'] ?? ['Normal Sugar', 'Less Sugar', 'No Sugar']
+                    ]
                 ];
             }
         }
@@ -723,6 +960,7 @@ class KopiKenanganApi
         // 1. Process API items
         $processedItems = [];
         $masterItemsCache = null;
+        $liveV2Sizes = $this->getLiveV2SizesCache($outletCode);
 
         foreach ($items as &$item) {
             $key = $item['key'] ?? $item['id'] ?? '';
@@ -831,146 +1069,58 @@ class KopiKenanganApi
                 }
             }
 
-            // Determine Markup Fee: Item override (by key or name) > Category markup > Default markup
-            $fee = null;
-
-            // 1. Check Item Markup Override by key or name (excluding Large-specific overrides)
-            foreach ($itemMarkupOverrides as $oKey => $oFee) {
-                // Large overrides only apply when calculating the Large size price
-                if (preg_match('/\(large\)$/i', trim((string)$oKey))) {
-                    continue;
-                }
-                $normOK = strtolower(str_replace([' ', '_', '-'], '', (string)$oKey));
-                if ($oKey === $key || $oKey === $name || $normOK === $normKey || $normOK === $normName || str_contains($normName, $normOK) || str_contains($normKey, $normOK)) {
-                    $fee = (float) $oFee;
-                    break;
-                }
-            }
-
-            // 2. Check Category Markup
-            if ($fee === null) {
-                foreach ($categoryMarkups as $cKey => $cFee) {
-                    $cLower = strtolower($cKey);
-                    $catLower = strtolower($category);
-                    if ($cKey === $category || $cLower === $catLower) {
-                        $fee = (float) $cFee;
-                        break;
-                    }
-                    if (($cLower === 'food' || $cLower === 'makanan') && (!empty($item['isFood']) || $catLower === 'food')) {
-                        $fee = (float) $cFee;
-                        break;
-                    }
-                    if (($cLower === 'minuman' || $cLower === 'drinks' || $cLower === 'beverage') && empty($item['isFood']) && $catLower !== 'food') {
-                        $fee = (float) $cFee;
-                        break;
-                    }
-                }
-            }
-
-            // 3. Fallback to default markup
-            if ($fee === null) {
-                $fee = $defaultMarkup;
-            }
-
-            // Formula Fee (Murni: harga asli - 50% + fee, tanpa surcharge tambahan agar harga sesuai aplikasi asli)
-            $effectiveFee = $fee;
+            // Determine Markup Fee & Overrides via shared helper
+            $rules = $this->resolveItemPricingRules($name, (string)$key, $category, !empty($item['isFood']));
+            $fee = $rules['fee'];
+            $effectiveLargeFee = $rules['largeFee'];
+            $discountPercent = $rules['discountPercent'];
 
             // Raw price from API
             $rawApiPrice = isset($item['price']) ? (float)$item['price'] : 0;
 
             // Calculate Selling Price using Kedai Kyuti Formula: (Harga Asli - 50%) + Fee
-            if ($origPrice > 0) {
+            if ($rules['regOverride'] !== null) {
+                $calculatedPrice = $rules['regOverride'];
+            } elseif ($origPrice > 0) {
                 $discountedBase = $origPrice * (1 - ($discountPercent / 100));
-                $calculatedPrice = round($discountedBase + $effectiveFee);
+                $calculatedPrice = round($discountedBase + $fee);
             } elseif ($rawApiPrice > 0) {
                 $calculatedPrice = round($rawApiPrice);
             } else {
                 $calculatedPrice = (float)($item['price'] ?? 0);
             }
 
-            // Manual fixed price override if configured (by key or name)
-            foreach ($priceOverrides as $pKey => $pPrice) {
-                $normPK = strtolower(str_replace([' ', '_', '-'], '', (string)$pKey));
-                if ($pKey === $key || $pKey === $name || $normPK === $normKey || $normPK === $normName) {
-                    $calculatedPrice = (float) $pPrice;
-                    break;
-                }
-            }
-
             $item['price'] = $calculatedPrice;
             $item['normalPrice'] = $isFood ? 0 : $origPrice;
 
-            // Menu khusus ukuran Regular saja (misal: Butterscotch Sea Salt Crumble tidak ada ukuran Large)
-            $regularOnlyList = config('store.regular_only_items', [
-                'Butterscotch Sea Salt Crumble',
-                'butterscotchseasaltcrumble',
-            ]);
-            $isRegularOnly = false;
-            foreach ($regularOnlyList as $regItem) {
-                $normReg = strtolower(str_replace([' ', '_', '-'], '', (string)$regItem));
-                if ($normName === $normReg || $normKey === $normReg || str_contains($normName, $normReg) || str_contains($normKey, $normReg)) {
-                    $isRegularOnly = true;
-                    break;
-                }
-            }
+            // Regular-only products check (e.g. Butterscotch Sea Salt Crumble, Single-size Teas, Brewed, Water)
+            $pidStr = (string)($item['id'] ?? '');
+            $v2Cached = ($pidStr !== '' && isset($liveV2Sizes[$pidStr])) ? $liveV2Sizes[$pidStr] : null;
+            $isRegularOnly = $isFood || $this->isRegularOnlyProduct($name, (string)$key, $item) || ($v2Cached && !empty($v2Cached['noLarge']));
 
             if ($isRegularOnly) {
                 $hasLargeSize = false;
                 $item['noLarge'] = true;
-                unset($item['largePrice'], $item['largeNormal']);
+                unset($item['largePrice'], $item['largeNormal'], $item['largeBase']);
                 if (isset($item['options']['sizes'])) {
-                    $item['options']['sizes'] = array_values(array_filter((array)$item['options']['sizes'], function($s) {
-                        return strtolower($s) !== 'large';
-                    }));
-                    if (empty($item['options']['sizes'])) {
-                        $item['options']['sizes'] = ['Regular'];
-                    }
+                    $item['options']['sizes'] = $isFood ? [] : ['Regular'];
                 }
             } else {
-                // Handle Large Price if available or if size options include Large
-                $hasLargeSize = !empty($item['largePrice']) || (isset($item['options']['sizes']) && in_array('Large', (array)$item['options']['sizes'], true));
+                $hasLargeSize = !empty($item['largePrice']) || !empty($item['largeBase']) || (isset($item['options']['sizes']) && in_array('Large', (array)$item['options']['sizes'], true));
             }
 
             if ($hasLargeSize) {
-                // Check if there is an override specifically for Large size (e.g. "Kopi Kenangan Mantan (Large)")
-                $largeFee = null;
-                $largeKey = $name . ' (Large)';
-                $normLargeKey = strtolower(str_replace([' ', '_', '-', '(', ')'], '', $largeKey));
-
-                foreach ($itemMarkupOverrides as $oKey => $oFee) {
-                    $oKeyStr = trim((string)$oKey);
-                    if (preg_match('/\(large\)$/i', $oKeyStr)) {
-                        $normOK = strtolower(str_replace([' ', '_', '-', '(', ')'], '', $oKeyStr));
-                        $basePart = trim(preg_replace('/\(large\)$/i', '', $oKeyStr));
-                        $normBasePart = strtolower(str_replace([' ', '_', '-', '(', ')'], '', $basePart));
-
-                        if (
-                            strtolower($oKeyStr) === strtolower($largeKey) ||
-                            $normOK === $normLargeKey ||
-                            $normBasePart === $normKey ||
-                            $normBasePart === $normName ||
-                            str_contains($normName, $normBasePart) ||
-                            str_contains($normBasePart, $normName)
-                        ) {
-                            $largeFee = (float)$oFee;
-                            break;
-                        }
-                    }
-                }
-
-                $effectiveLargeFee = ($largeFee !== null) ? $largeFee : $fee;
-
-                // Determine Original Large Price (Normal / Outlet Price)
-                // Kopi Kenangan official rules:
-                // Check raw data: largeBase or largeNormal first (holds real outlet large price)
+                // Determine Original Large Price (prefer live v2 cache, then adjusted parse value, then master reference)
                 $origLarge = 0.0;
-                if (!empty($item['largeBase']) && (float)$item['largeBase'] > 0) {
+                if ($v2Cached && !empty($v2Cached['largeNormal']) && (float)$v2Cached['largeNormal'] > $origPrice) {
+                    $origLarge = (float)$v2Cached['largeNormal'];
+                } elseif (!empty($item['largeBase']) && (float)$item['largeBase'] > $origPrice) {
                     $origLarge = (float)$item['largeBase'];
-                } elseif (!empty($item['largeNormal']) && (float)$item['largeNormal'] > 0) {
+                } elseif (!empty($item['largeNormal']) && (float)$item['largeNormal'] > $origPrice) {
                     $origLarge = (float)$item['largeNormal'];
                 }
 
-                // If not directly on item, check master database
+                // If not already resolved, consult master snapshot with dynamic adjustment
                 if ($origLarge <= 0) {
                     if ($masterItemsCache === null) {
                         $masterMenu = $this->getFallbackMenu($outletCode);
@@ -983,33 +1133,16 @@ class KopiKenanganApi
                         }
                     }
                     $refMaster = $masterItemsCache[$normName] ?? $masterItemsCache[$normKey] ?? null;
-                    if ($refMaster && !empty($refMaster['largeBase']) && (float)$refMaster['largeBase'] > 0) {
-                        $origLarge = (float)$refMaster['largeBase'];
-                    }
-                }
-
-                $isKKM = str_contains($normName, 'kenanganmantan') || str_contains($normKey, 'kenanganmantan') || str_contains($normName, 'kkm') || str_contains($normKey, 'kkm');
-                if (!empty($menuData['premium'])) {
-                    if ($isKKM) {
-                        $origLarge = max($origLarge, $origPrice + 6000.0);
-                    } elseif ($origLarge <= 0 || $origLarge <= $origPrice) {
-                        $diff = ($origPrice >= 26000) ? 8000.0 : 6000.0;
-                        $origLarge = $origPrice + $diff;
-                    }
-                } else {
-                    if ($origLarge <= 0) {
-                        if ($isKKM) {
-                            $origLarge = 25000.0;
-                        } elseif ($origPrice > 0) {
-                            $diff = ($origPrice >= 26000) ? 8000.0 : 6000.0;
-                            $origLarge = $origPrice + $diff;
-                        }
+                    if ($refMaster) {
+                        $refReg = (float)($refMaster['normalPrice'] ?? $refMaster['outletPrice'] ?? 0);
+                        $refLrg = (float)($refMaster['largeBase'] ?? $refMaster['largeNormal'] ?? 0);
+                        $origLarge = $this->inferAdjustedLargeNormal($origPrice, $refReg, $refLrg);
                     }
                 }
 
                 // Ensure large normal price is always higher than regular normal price
-                if ($origLarge <= $origPrice) {
-                    $diff = ($origPrice >= 26000) ? 8000.0 : 6000.0;
+                if ($origLarge <= $origPrice && $origPrice > 0) {
+                    $diff = ($origPrice >= 26000) ? 9000.0 : 8000.0;
                     $origLarge = $origPrice + $diff;
                 }
 
@@ -1017,17 +1150,13 @@ class KopiKenanganApi
                 $item['largeBase'] = $origLarge;
 
                 // Calculate Large Selling Price using Kedai Kyuti Formula: (Harga Asli Large - 50%) + Fee
-                $effectiveLargeMarkup = $effectiveLargeFee;
-                if ($origLarge > 0) {
+                if ($rules['largeOverride'] !== null) {
+                    $calcLarge = $rules['largeOverride'];
+                } elseif ($origLarge > 0) {
                     $discountedLarge = $origLarge * (1 - ($discountPercent / 100));
-                    $calcLarge = round($discountedLarge + $effectiveLargeMarkup);
+                    $calcLarge = round($discountedLarge + $effectiveLargeFee);
                 } else {
-                    $calcLarge = round(($origPrice * 1.35 * (1 - ($discountPercent / 100))) + $effectiveLargeMarkup);
-                }
-
-                // Check manual price override for large
-                if (isset($priceOverrides[$largeKey])) {
-                    $calcLarge = (float) $priceOverrides[$largeKey];
+                    $calcLarge = round(($origPrice * 1.35 * (1 - ($discountPercent / 100))) + $effectiveLargeFee);
                 }
 
                 // Ensure large price is strictly higher than regular price
@@ -1149,262 +1278,46 @@ class KopiKenanganApi
     }
 
     /**
-     * Fetch Live Item Details (Addons, Groups, Modifiers, Prices) from Upstream API
-     * URL: https://tixandcoffee.developerngantuk.my.id/api/kopken/item?outlet={outlet}&code={code}&key={key}
+     * Fetch Live Item Details (Variants, Sizes, Regular & Large Prices, Addons) directly from
+     * https://kopkenapi.swamptechnology.id/api/product/get_product_options_v2
      */
-    public function getItemDetails(string $outletCode, string $itemCode = '', string $itemKey = ''): array
+    public function getItemDetails(string $outletCode, string $itemCode = '', string $itemKey = '', string $productId = '', bool $forceRefresh = false): array
     {
         $outletCode = trim($outletCode);
         if ($outletCode === '') {
             $outletCode = config('store.default_outlet', 'LA.CODEFIN');
         }
+        $productId = trim($productId);
 
-        $upstreamCacheKey = 'raw_item_' . preg_replace('/[^A-Za-z0-9_-]/', '_', $outletCode . '_' . $itemCode . '_' . $itemKey);
-        $rawResponse = $this->getCache($upstreamCacheKey, 120);
-
-        if ($rawResponse === null) {
-            $sources = [
-                'https://tixandcoffee.developerngantuk.my.id',
-                'https://ridstore.developerngantuk.my.id',
-                'https://tyaastore.my.id',
-                $this->origin ?: 'https://twinsjasdor.my.id'
-            ];
-            $params = [
-                'outlet' => $outletCode,
-            ];
-            if (!empty($itemCode)) {
-                $params['code'] = $itemCode;
-            }
-            if (!empty($itemKey)) {
-                $params['key'] = $itemKey;
-            }
-
-            foreach ($sources as $src) {
-                $src = rtrim($src, '/');
-                $url = $src . '/api/kopken/item';
-                $resp = $this->httpRequest($url, $params);
-                if ($resp && is_array($resp) && (!empty($resp['groups']) || !empty($resp['prices']) || isset($resp['isSoldOut']))) {
-                    $rawResponse = $resp;
-                    $this->setCache($upstreamCacheKey, $rawResponse);
-                    break;
-                }
-            }
-        }
-
-        if ($rawResponse && is_array($rawResponse)) {
-            // Deep copy so upstream cache remains untouched and pure
-            $response = json_decode(json_encode($rawResponse), true);
-
-            // Check if item is food (Food items have NO drink groups/options: sizes, temps, ices, sugars)
-            $isDefiniteFood = (bool) preg_match('/puff|croissant|panini|toast|bread|roti|donut|bagel|cookie|bungeoppang|nugget|nasi|chicken|spaghetti|pasta|danish|snack|pie|bolognese|carbonara|aglio/i', $itemKey . ' ' . $itemCode);
-            $isDrinkKey = !$isDefiniteFood && (bool) preg_match('/latte|frappe|coffee|kopi|espresso|americano|cappuccino|macchiato|tea|matcha|shake|freeze|lemonade|chocolate|choco|boba|drink|susu|avocado|hibiscus|babyccino|cold\s*brew|bluebericano|strawbericano/i', $itemKey . ' ' . $itemCode);
-            $isFoodItem = $isDefiniteFood || (!$isDrinkKey && (bool) preg_match('/cheesycake|\bcake\b|chiller|meal/i', $itemKey . ' ' . $itemCode));
-            if (!$isFoodItem && !$isDrinkKey) {
-                $menu = $this->getMenu($outletCode);
-                foreach ($menu['items'] ?? [] as $mi) {
-                    if (($itemKey !== '' && ($mi['key'] ?? '') === $itemKey) || ($itemCode !== '' && ($mi['code'] ?? '') === $itemCode)) {
-                        if (!empty($mi['isFood']) || ($mi['category'] ?? '') === 'Food') {
-                            $isFoodItem = true;
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if ($isFoodItem) {
-                $response['groups'] = [];
-                $response['addons'] = [];
-                $response['isFood'] = true;
-                return $response;
-            }
-
-            // 1. Remove 'Jumbo' from groups and detect 'Large' IDs
-            $jumboIds = [];
-            $largeIds = [];
-            if (!empty($response['groups']) && is_array($response['groups'])) {
-                foreach ($response['groups'] as &$group) {
-                    $gKey = strtolower($group['key'] ?? '');
-                    $gName = strtolower($group['name'] ?? '');
-                    if ($gKey === 'size' || $gName === 'size' || $gName === 'ukuran') {
-                        $group['values'] = array_values(array_filter($group['values'], function($val) use (&$jumboIds, &$largeIds) {
-                            $t = strtolower($val['text'] ?? '');
-                            $vId = strtolower((string)($val['id'] ?? ''));
-                            if ($t === 'jumbo' || $vId === 'jumbo' || str_contains($t, 'jumbo')) {
-                                $jumboIds[] = (string)$val['id'];
-                                return false;
-                            }
-                            if ($t === 'large' || $vId === 'large' || str_contains($t, 'large')) {
-                                $largeIds[] = (string)$val['id'];
-                            }
-                            return true;
-                        }));
-                    }
-                }
-                unset($group);
-            }
-
-            // Remove jumbo combinations from prices and normals
-            if (!empty($jumboIds) && !empty($response['prices']) && is_array($response['prices'])) {
-                foreach ($jumboIds as $jId) {
-                    foreach (array_keys($response['prices']) as $cKey) {
-                        $parts = explode('|', (string)$cKey);
-                        if (in_array((string)$jId, $parts, true)) {
-                            unset($response['prices'][$cKey]);
-                            if (isset($response['normals'][$cKey])) {
-                                unset($response['normals'][$cKey]);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Check if regular only item (e.g. Butterscotch Sea Salt Crumble)
-            $isRegularOnly = false;
-            $regularOnlyList = config('store.regular_only_items', [
-                'Butterscotch Sea Salt Crumble',
-                'butterscotchseasaltcrumble',
-            ]);
-            $normCheckKey = strtolower(str_replace([' ', '_', '-'], '', (string)$itemKey));
-            foreach ($regularOnlyList as $regItem) {
-                $normReg = strtolower(str_replace([' ', '_', '-'], '', (string)$regItem));
-                if ($normCheckKey === $normReg || str_contains($normCheckKey, $normReg)) {
-                    $isRegularOnly = true;
-                    break;
-                }
-            }
-
-            // Remove Large if item is regular only
-            if ($isRegularOnly) {
-                if (!empty($response['groups']) && is_array($response['groups'])) {
-                    foreach ($response['groups'] as &$group) {
-                        $gKey = strtolower($group['key'] ?? '');
-                        $gName = strtolower($group['name'] ?? '');
-                        if ($gKey === 'size' || $gName === 'size' || $gName === 'ukuran') {
-                            $group['values'] = array_values(array_filter($group['values'], function($val) use (&$largeIds) {
-                                $t = strtolower($val['text'] ?? '');
-                                $vId = strtolower((string)($val['id'] ?? ''));
-                                if ($t === 'large' || $vId === 'large' || str_contains($t, 'large')) {
-                                    $largeIds[] = (string)$val['id'];
-                                    return false;
-                                }
-                                return true;
-                            }));
-                            if (!empty($group['values'])) {
-                                $group['default'] = $group['values'][0]['id'];
-                            }
-                        }
-                    }
-                    unset($group);
-                }
-
-                if (!empty($largeIds) && !empty($response['prices']) && is_array($response['prices'])) {
-                    foreach ($largeIds as $lId) {
-                        foreach (array_keys($response['prices']) as $cKey) {
-                            $parts = explode('|', (string)$cKey);
-                            if (in_array((string)$lId, $parts, true)) {
-                                unset($response['prices'][$cKey]);
-                                if (isset($response['normals'][$cKey])) {
-                                    unset($response['normals'][$cKey]);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Adjust prices & calculate normals with accurate fee markup dynamically!
-            if (!empty($response['prices']) && is_array($response['prices'])) {
-                $menu = $this->getMenu($outletCode);
-                $matchedItem = null;
-                foreach ($menu['items'] ?? [] as $mi) {
-                    if (($itemKey !== '' && ($mi['key'] ?? '') === $itemKey) || ($itemCode !== '' && ($mi['code'] ?? '') === $itemCode)) {
-                        $matchedItem = $mi;
-                        break;
-                    }
-                }
-
-                // Base selling & normal prices from $matchedItem
-                $calculatedBase = (float)($matchedItem['price'] ?? 15500);
-                $origBaseNormal = (float)($matchedItem['normalPrice'] ?? $matchedItem['outletPrice'] ?? 19000);
-                if ($origBaseNormal <= 0) $origBaseNormal = 19000;
-
-                $origLargeNormal = (float)($matchedItem['largeNormal'] ?? $matchedItem['largeBase'] ?? 0);
-                if ($origLargeNormal <= 0) {
-                    $origLargeNormal = $origBaseNormal + 7000;
-                }
-                $largePriceBase = (float)($matchedItem['largePrice'] ?? round(($origLargeNormal * 0.5) + 5000));
-
-                // Segregate combos into Regular vs Large to find their respective base raw prices
-                $rawRegPrices = [];
-                $rawLargePrices = [];
-                foreach ($response['prices'] as $combo => $rawP) {
-                    $parts = explode('|', (string)$combo);
-                    $isLarge = false;
-                    foreach ($parts as $partId) {
-                        if (in_array((string)$partId, $largeIds, true)) {
-                            $isLarge = true;
-                            break;
-                        }
-                    }
-                    if ($isLarge) {
-                        $rawLargePrices[] = (float)$rawP;
-                    } else {
-                        $rawRegPrices[] = (float)$rawP;
-                    }
-                }
-
-                $rawRegBase = !empty($rawRegPrices) ? min($rawRegPrices) : (float)($response['price'] ?? 14500);
-                $rawLargeBase = !empty($rawLargePrices) ? min($rawLargePrices) : ($rawRegBase + 6000);
-
-                $normals = [];
-                foreach ($response['prices'] as $combo => &$p) {
-                    $rawP = (float)$p;
-
-                    // Check if this combo is Large
-                    $isLargeCombo = false;
-                    $parts = explode('|', (string)$combo);
-                    foreach ($parts as $partId) {
-                        if (in_array((string)$partId, $largeIds, true)) {
-                            $isLargeCombo = true;
-                            break;
-                        }
-                    }
-
-                    if ($isLargeCombo) {
-                        // Extra modifier difference (e.g. Oatside milk +3.000)
-                        $extraDiff = max(0, $rawP - $rawLargeBase);
-                        $p = round($largePriceBase + $extraDiff);
-                        // Normal price strictly starts from $origLargeNormal (e.g. 25.000) + any modifier
-                        $normals[$combo] = round($origLargeNormal + ($extraDiff * 2));
-                    } else {
-                        // Extra modifier difference (e.g. Oatside milk +3.000)
-                        $extraDiff = max(0, $rawP - $rawRegBase);
-                        $p = round($calculatedBase + $extraDiff);
-                        // Normal price strictly starts from $origBaseNormal (e.g. 19.000) + any modifier
-                        $normals[$combo] = round($origBaseNormal + ($extraDiff * 2));
-                    }
-                }
-                unset($p);
-
-                $response['normals'] = $normals;
-            }
-
-            return $response;
-        }
-
-        // Dynamic fallback for items when upstream modifier endpoint is unavailable
+        // Find matching menu item for category, food check, and fallback product_id resolution
         $menu = $this->getMenu($outletCode);
         $matchedItem = null;
+        $normSearchKey = strtolower(preg_replace('/[^a-z0-9]/', '', $itemKey));
+
         foreach ($menu['items'] ?? [] as $mi) {
-            if (($itemKey !== '' && ($mi['key'] ?? '') === $itemKey) || ($itemCode !== '' && ($mi['code'] ?? '') === $itemCode)) {
+            $miId = (string)($mi['id'] ?? '');
+            $miCode = (string)($mi['code'] ?? '');
+            $miKey = (string)($mi['key'] ?? '');
+            $miNormName = strtolower(preg_replace('/[^a-z0-9]/', '', (string)($mi['name'] ?? '')));
+
+            if ($productId !== '' && $miId === $productId) {
+                $matchedItem = $mi;
+                break;
+            }
+            if ($itemCode !== '' && ($miCode === $itemCode || (strlen($itemCode) >= 6 && str_starts_with($miCode, $itemCode)))) {
+                $matchedItem = $mi;
+                break;
+            }
+            if ($itemKey !== '' && ($miKey === $itemKey || ($normSearchKey !== '' && ($miNormName === $normSearchKey || strtolower(preg_replace('/[^a-z0-9]/', '', $miKey)) === $normSearchKey)))) {
                 $matchedItem = $mi;
                 break;
             }
         }
 
-        $itemName = $matchedItem['name'] ?? $itemKey;
+        $itemName = $matchedItem['name'] ?? ($itemKey ?: $itemCode);
+        $itemCat = $matchedItem['category'] ?? 'Coffee';
         $isDrink = $this->isDrinkBeverage($itemName);
-        $isFoodItem = !$isDrink && $this->isFoodProduct($itemName, $matchedItem['category'] ?? '');
+        $isFoodItem = !$isDrink && ($this->isFoodProduct($itemName, $itemCat) || !empty($matchedItem['isFood']) || $itemCat === 'Food');
 
         if ($isFoodItem) {
             return [
@@ -1413,13 +1326,382 @@ class KopiKenanganApi
                 'addons' => [],
                 'groups' => [],
                 'extras' => [],
-                'isFood' => true
+                'isFood' => true,
+                'fromLiveApi' => true,
             ];
         }
 
-        // Standard drink customization groups
+        $normSlug = strtolower(preg_replace('/[^a-z0-9]/', '', $itemName));
+        if ($normSlug === 'airmineral') {
+            $regPrice = (float)($matchedItem['price'] ?? 10000);
+            $regNormal = (float)($matchedItem['normalPrice'] ?? 10000);
+            return [
+                'isSoldOut' => !empty($matchedItem['isSoldOut']),
+                'reason' => '',
+                'addons' => [],
+                'groups' => [[
+                    'id' => 'size',
+                    'key' => 'size',
+                    'name' => 'Ukuran',
+                    'values' => [['id' => 'regular', 'text' => 'Regular']],
+                    'default' => 'regular',
+                    'impact' => true,
+                ]],
+                'prices' => ['regular' => $regPrice],
+                'normals' => ['regular' => $regNormal],
+                'isFood' => false,
+                'fromLiveApi' => true,
+            ];
+        }
+
+        $resolvedProductId = (ctype_digit($productId) && (int)$productId > 0)
+            ? $productId
+            : ((isset($matchedItem['id']) && ctype_digit((string)$matchedItem['id'])) ? (string)$matchedItem['id'] : '');
+
+        // Query kopkenapi.swamptechnology.id live options v2 endpoint (30s short cache unless forceRefresh)
+        $rawV2 = null;
+        if ($resolvedProductId !== '') {
+            $v2CacheKey = 'raw_v2_opt_' . preg_replace('/[^A-Za-z0-9_-]/', '_', $outletCode . '_' . $resolvedProductId);
+            if ($forceRefresh) {
+                $this->deleteCache($v2CacheKey);
+            } else {
+                $rawV2 = $this->getCache($v2CacheKey, 30);
+            }
+
+            if ($rawV2 === null) {
+                $v2Url = rtrim($this->baseUrl, '/') . '/product/get_product_options_v2';
+                $resp = $this->httpRequest($v2Url, [
+                    'product_id' => $resolvedProductId,
+                    'store_code' => $outletCode,
+                ], 1, 6);
+                if (is_array($resp) && !empty($resp['data']) && (!empty($resp['data']['option_product_map']) || !empty($resp['data']['product_dimension_wording']))) {
+                    $rawV2 = $resp['data'];
+                    $this->setCache($v2CacheKey, $rawV2);
+                }
+            }
+        }
+
+        if (is_array($rawV2)) {
+            $isRegularOnly = $this->isRegularOnlyProduct($itemName, $itemKey, $matchedItem ?? []);
+            $dimWordings = $rawV2['product_dimension_wording']['dimension_wordings'] ?? [];
+            $defaultSku = $rawV2['default_selection_impact_sku'] ?? [];
+            $optionMap = $rawV2['option_product_map'] ?? [];
+
+            $groups = [];
+            $impactDimCodes = [];
+            $excludedValIds = [];
+            $largeValIds = [];
+            $regularValIds = [];
+
+            foreach ($dimWordings as $dw) {
+                $dimCode = (string)($dw['dimension_code'] ?? '');
+                $dimName = trim((string)($dw['dimension_text'] ?? ''));
+                if ($dimCode === '' || $dimName === '') {
+                    continue;
+                }
+
+                $dimLower = strtolower($dimName);
+                $isSizeGroup = ($dimLower === 'size' || $dimLower === 'ukuran');
+                $vals = [];
+                $groupRegIds = [];
+
+                foreach ($dw['dimension_value_wordings'] ?? [] as $vw) {
+                    $valId = (string)($vw['value'] ?? '');
+                    $valText = trim((string)($vw['value_text'] ?? ''));
+                    if ($valId === '' || $valText === '') {
+                        continue;
+                    }
+                    $valLow = strtolower($valText);
+
+                    if ($isSizeGroup) {
+                        if (str_contains($valLow, 'jumbo')) {
+                            $excludedValIds[$valId] = true;
+                            continue;
+                        }
+                        if ($isRegularOnly && str_contains($valLow, 'large')) {
+                            $excludedValIds[$valId] = true;
+                            continue;
+                        }
+                        if (str_contains($valLow, 'large')) {
+                            $largeValIds[$valId] = true;
+                        } elseif (str_contains($valLow, 'regular') || str_contains($valLow, 'reguler')) {
+                            $regularValIds[$valId] = true;
+                            $groupRegIds[] = $valId;
+                        }
+                    }
+
+                    $vals[] = ['id' => $valId, 'text' => $valText];
+                }
+
+                if (empty($vals)) {
+                    continue;
+                }
+
+                $impactDimCodes[] = $dimCode;
+                $validIds = array_column($vals, 'id');
+                $rawDef = isset($defaultSku[$dimCode]) ? (string)$defaultSku[$dimCode] : '';
+
+                // Default to Regular size so modal opens matching menu card price (even during Free Upsize promo)
+                if ($isSizeGroup && !empty($groupRegIds)) {
+                    $defId = $groupRegIds[0];
+                } elseif ($rawDef !== '' && in_array($rawDef, $validIds, true)) {
+                    $defId = $rawDef;
+                } else {
+                    $defId = $validIds[0];
+                }
+
+                $groupKey = $isSizeGroup
+                    ? 'size'
+                    : (str_contains($dimLower, 'temp') ? 'temp'
+                    : (str_contains($dimLower, 'sugar') ? 'sugar'
+                    : (str_contains($dimLower, 'bean') ? 'beans'
+                    : (str_contains($dimLower, 'milk') ? 'milk' : $dimCode))));
+
+                $groups[] = [
+                    'id' => $dimCode,
+                    'key' => $groupKey,
+                    'name' => $dimName,
+                    'values' => $vals,
+                    'default' => $defId,
+                    'impact' => !empty($optionMap),
+                ];
+            }
+
+            // Append note groups (e.g. Ice Level with invisible_when hot temperature)
+            foreach ($rawV2['notes'] ?? [] as $noteWrap) {
+                foreach ($noteWrap['groups'] ?? [] as $ng) {
+                    $optType = (string)($ng['option_type'] ?? '');
+                    $optName = trim((string)($ng['option_name'] ?? ''));
+                    if ($optType === '' || $optName === '') {
+                        continue;
+                    }
+                    $nVals = $ng['values'] ?? [];
+                    $nTexts = $ng['value_texts'] ?? ($ng['display_value_texts'] ?? []);
+                    $vals = [];
+                    foreach ($nVals as $i => $nv) {
+                        $vid = (string)$nv;
+                        $vt = trim((string)($nTexts[$i] ?? $vid));
+                        if ($vid !== '' && $vt !== '') {
+                            $vals[] = ['id' => $vid, 'text' => $vt];
+                        }
+                    }
+                    if (empty($vals)) {
+                        continue;
+                    }
+
+                    $hideWhen = [];
+                    if (!empty($ng['invisible_when']) && is_array($ng['invisible_when'])) {
+                        foreach ($ng['invisible_when'] as $hwDim => $hwVal) {
+                            $hideWhen[(string)$hwDim] = (string)$hwVal;
+                        }
+                    }
+
+                    $defNote = isset($ng['select_value']) ? (string)$ng['select_value'] : $vals[0]['id'];
+                    $validNoteIds = array_column($vals, 'id');
+                    if (!in_array($defNote, $validNoteIds, true)) {
+                        $defNote = $vals[0]['id'];
+                    }
+
+                    $groups[] = [
+                        'id' => $optType,
+                        'key' => str_contains(strtolower($optName), 'ice') ? 'ice' : $optType,
+                        'name' => $optName,
+                        'values' => $vals,
+                        'default' => $defNote,
+                        'impact' => false,
+                        'hideWhen' => $hideWhen ?: null,
+                    ];
+                }
+            }
+
+            // Calculate prices & normals for every valid variant combination using Kedai Kyuti formula
+            $rules = $this->resolveItemPricingRules(
+                $itemName,
+                (string)($matchedItem['key'] ?? $itemKey),
+                $itemCat,
+                false
+            );
+            $discountPercent = $rules['discountPercent'];
+            $fee = $rules['fee'];
+            $largeFee = $rules['largeFee'];
+
+            $tempCombos = [];
+            $regOrigs = [];
+            $largeOrigs = [];
+
+            foreach ($optionMap as $rawMapKey => $entry) {
+                $dimToVal = [];
+                foreach (explode(':', (string)$rawMapKey) as $seg) {
+                    if ($seg !== '' && str_contains($seg, '-')) {
+                        [$dc, $vc] = explode('-', $seg, 2);
+                        $dimToVal[(string)$dc] = (string)$vc;
+                    }
+                }
+
+                // Skip combinations using excluded options (Jumbo, or Large on regular-only)
+                $skip = false;
+                $comboParts = [];
+                $isLargeCombo = false;
+                foreach ($dimToVal as $vc) {
+                    if (isset($excludedValIds[$vc])) {
+                        $skip = true;
+                        break;
+                    }
+                    if (isset($largeValIds[$vc])) {
+                        $isLargeCombo = true;
+                    }
+                }
+                if ($skip) {
+                    continue;
+                }
+
+                foreach ($impactDimCodes as $dc) {
+                    if (!isset($dimToVal[$dc])) {
+                        $skip = true;
+                        break;
+                    }
+                    $comboParts[] = $dimToVal[$dc];
+                }
+                if ($skip || empty($comboParts)) {
+                    continue;
+                }
+
+                // Upstream original price before any in-app discount (price + discount_amount catches Free Upsize promo)
+                $origCombo = (float)($entry['price'] ?? 0) + (float)($entry['discount_amount'] ?? 0);
+                if ($origCombo <= 0) {
+                    continue;
+                }
+
+                $comboKey = implode('|', $comboParts);
+                $tempCombos[$comboKey] = [
+                    'orig' => $origCombo,
+                    'isLarge' => $isLargeCombo,
+                    'addonSkus' => array_values(array_map('strval', (array)($entry['addon_skus'] ?? []))),
+                ];
+
+                if ($isLargeCombo) {
+                    $largeOrigs[] = $origCombo;
+                } else {
+                    $regOrigs[] = $origCombo;
+                }
+            }
+
+            $minRegOrig = !empty($regOrigs) ? min($regOrigs) : (float)($matchedItem['normalPrice'] ?? 0);
+            $minLargeOrig = !empty($largeOrigs) ? min($largeOrigs) : 0.0;
+
+            $prices = [];
+            $normals = [];
+            $comboAddons = [];
+
+            foreach ($tempCombos as $cKey => $info) {
+                $orig = $info['orig'];
+                $isL = $info['isLarge'];
+
+                if ($isL) {
+                    if ($rules['largeOverride'] !== null) {
+                        $extraDiff = ($minLargeOrig > 0) ? max(0, $orig - $minLargeOrig) : 0;
+                        $selling = round($rules['largeOverride'] + ($extraDiff * (1 - ($discountPercent / 100))));
+                    } else {
+                        $selling = round(($orig * (1 - ($discountPercent / 100))) + $largeFee);
+                    }
+                } else {
+                    if ($rules['regOverride'] !== null) {
+                        $extraDiff = ($minRegOrig > 0) ? max(0, $orig - $minRegOrig) : 0;
+                        $selling = round($rules['regOverride'] + ($extraDiff * (1 - ($discountPercent / 100))));
+                    } else {
+                        $selling = round(($orig * (1 - ($discountPercent / 100))) + $fee);
+                    }
+                }
+
+                $prices[$cKey] = $selling;
+                $normals[$cKey] = round($orig);
+                $comboAddons[$cKey] = $info['addonSkus'];
+            }
+
+            // Parse Addons (Topping & Syrup) directly from live API
+            $hasAddonKey = array_key_exists('product_addon_wording', $rawV2);
+            $addonWordings = $rawV2['product_addon_wording']['addon_wordings'] ?? [];
+            $addons = [];
+
+            if ($hasAddonKey && is_array($addonWordings)) {
+                // Sort so Topping displays before Syrup
+                usort($addonWordings, function ($a, $b) {
+                    $aIsTop = stripos((string)($a['dimension_text'] ?? ''), 'topping') !== false ? 0 : 1;
+                    $bIsTop = stripos((string)($b['dimension_text'] ?? ''), 'topping') !== false ? 0 : 1;
+                    return $aIsTop <=> $bIsTop;
+                });
+
+                foreach ($addonWordings as $aw) {
+                    $aName = trim((string)($aw['dimension_text'] ?? 'Topping'));
+                    $aId = strtolower(preg_replace('/[^a-z0-9]+/i', '_', $aName));
+                    $aVals = [];
+                    foreach ($aw['dimension_value_wordings'] ?? [] as $vw) {
+                        $sku = (string)($vw['addon_sku'] ?? $vw['value'] ?? '');
+                        $txt = trim((string)($vw['value_text'] ?? ''));
+                        $p = (float)($vw['addon_price'] ?? $vw['addon_price_dec'] ?? 6000);
+                        if ($sku !== '' && $txt !== '') {
+                            $aVals[] = [
+                                'id' => $sku,
+                                'text' => $txt,
+                                'price' => $p,
+                            ];
+                        }
+                    }
+                    if (!empty($aVals)) {
+                        $addons[] = [
+                            'id' => $aId,
+                            'name' => $aName,
+                            'hint' => 'opsional, boleh lebih dari satu',
+                            'values' => $aVals,
+                        ];
+                    }
+                }
+            } else {
+                $addons = config('addons', []);
+                $comboAddons = [];
+            }
+
+            // Persist real-time Regular & Large prices so menu endpoint stays synced for this outlet
+            $hasNoLargeReal = $isRegularOnly || empty($largeOrigs);
+            if ($minRegOrig > 0) {
+                $this->saveLiveV2SizePrice($outletCode, $resolvedProductId, $minRegOrig, $minLargeOrig, $hasNoLargeReal);
+            }
+
+            $baseRegSelling = ($rules['regOverride'] !== null)
+                ? $rules['regOverride']
+                : ($minRegOrig > 0 ? round(($minRegOrig * (1 - ($discountPercent / 100))) + $fee) : (float)($matchedItem['price'] ?? 0));
+            $baseLargeSelling = null;
+            if (!$hasNoLargeReal && $minLargeOrig > 0) {
+                $baseLargeSelling = ($rules['largeOverride'] !== null)
+                    ? $rules['largeOverride']
+                    : round(($minLargeOrig * (1 - ($discountPercent / 100))) + $largeFee);
+            }
+
+            return [
+                'isSoldOut' => !empty($rawV2['is_sold_out']),
+                'reason' => (string)($rawV2['inactive_reason'] ?? ''),
+                'desc' => (string)($rawV2['base_product']['description'] ?? ($matchedItem['desc'] ?? '')),
+                'addons' => $addons,
+                'comboAddons' => $comboAddons,
+                'groups' => $groups,
+                'prices' => $prices,
+                'normals' => $normals,
+                'isFood' => false,
+                'fromLiveApi' => true,
+                'liveSummary' => [
+                    'price' => $baseRegSelling,
+                    'normalPrice' => round($minRegOrig),
+                    'largePrice' => $baseLargeSelling,
+                    'largeNormal' => $minLargeOrig > 0 ? round($minLargeOrig) : null,
+                    'noLarge' => $hasNoLargeReal,
+                ],
+            ];
+        }
+
+        // Dynamic fallback only if upstream v2 endpoint fails/times out
         $isFrappe = stripos($itemName, 'frappe') !== false;
-        $hasNoLarge = !empty($matchedItem['noLarge']) || stripos($itemName, 'butterscotch sea salt crumble') !== false;
+        $isBericano = stripos($itemName, 'bericano') !== false;
+        $hasNoLarge = $this->isRegularOnlyProduct($itemName, $itemKey, $matchedItem ?? []);
 
         $sizeValues = [['id' => 'regular', 'text' => 'Regular']];
         if (!$hasNoLarge) {
@@ -1439,7 +1721,7 @@ class KopiKenanganApi
                 'id' => 'temp',
                 'key' => 'temp',
                 'name' => 'Suhu',
-                'values' => $isFrappe ? [['id' => 'ice', 'text' => 'Ice']] : [['id' => 'ice', 'text' => 'Ice'], ['id' => 'hot', 'text' => 'Hot']],
+                'values' => ($isFrappe || $isBericano) ? [['id' => 'ice', 'text' => 'Ice']] : [['id' => 'ice', 'text' => 'Ice'], ['id' => 'hot', 'text' => 'Hot']],
                 'default' => 'ice',
                 'impact' => false
             ],
@@ -1449,7 +1731,8 @@ class KopiKenanganApi
                 'name' => 'Tingkat Es',
                 'values' => [['id' => 'normal', 'text' => 'Normal Ice'], ['id' => 'less', 'text' => 'Less Ice'], ['id' => 'none', 'text' => 'No Ice']],
                 'default' => 'normal',
-                'impact' => false
+                'impact' => false,
+                'hideWhen' => ['temp' => 'hot']
             ],
             [
                 'id' => 'sugar',
@@ -1463,8 +1746,8 @@ class KopiKenanganApi
 
         $basePrice = (float)($matchedItem['price'] ?? 16000);
         $baseNormal = (float)($matchedItem['normalPrice'] ?? 22000);
-        $largePrice = (float)($matchedItem['largePrice'] ?? ($basePrice + 3500));
-        $largeNormal = (float)($matchedItem['largeNormal'] ?? ($baseNormal + 7000));
+        $largePrice = (float)($matchedItem['largePrice'] ?? ($basePrice + 4000));
+        $largeNormal = (float)($matchedItem['largeNormal'] ?? ($baseNormal + 8000));
 
         $prices = ['regular' => $basePrice];
         $normals = ['regular' => $baseNormal];
@@ -1480,7 +1763,8 @@ class KopiKenanganApi
             'groups' => $groups,
             'prices' => $prices,
             'normals' => $normals,
-            'isFood' => false
+            'isFood' => false,
+            'fromLiveApi' => false,
         ];
     }
 
@@ -1674,6 +1958,8 @@ class KopiKenanganApi
             if (!$isBundling && !$isFood) {
                 if (!empty($item['size'])) $options[] = $item['size'];
                 if (!empty($item['temp'])) $options[] = $item['temp'];
+                if (!empty($item['beans']) && strcasecmp((string)$item['beans'], 'Kenangan Blend') !== 0) $options[] = $item['beans'];
+                if (!empty($item['milk']) && strcasecmp((string)$item['milk'], 'Milk') !== 0) $options[] = $item['milk'];
                 if (!empty($item['ice'])) $options[] = $item['ice'];
                 if (!empty($item['sugar'])) $options[] = $item['sugar'];
             }
@@ -1984,14 +2270,14 @@ class KopiKenanganApi
      * Ultra-fast HTTP client for swamptechnology.id Serverless APIs.
      * Engineered with short 2s connect & 4s read timeouts to prevent Vercel timeouts.
      */
-    protected function httpRequest(string $url, array $params = [], int $retry = 1): ?array
+    protected function httpRequest(string $url, array $params = [], int $retry = 1, int $timeoutOverride = 0): ?array
     {
         if (!empty($params)) {
             $separator = (strpos($url, '?') !== false) ? '&' : '?';
             $url .= $separator . http_build_query($params);
         }
 
-        $timeout = (int) config('api_timeout', 4);
+        $timeout = $timeoutOverride > 0 ? $timeoutOverride : (int) config('api_timeout', 4);
 
         if (function_exists('curl_init')) {
             $ch = curl_init();
